@@ -1,0 +1,30 @@
+OSINT Search reúne programas libres de otras personas. Cada uno conserva su licencia y se incluye sin cambios, salvo lo indicado.
+El código fuente de cada versión está en la dirección que lo acompaña.
+
+Programa         Licencia                Código fuente
+---------------  ----------------------  ------------------------------------------------------------
+Sherlock         MIT                     https://github.com/sherlock-project/sherlock
+Maigret          MIT                     https://github.com/soxoj/maigret
+Holehe           GPL-3.0                 https://github.com/megadose/holehe
+User Scanner     MIT                     https://github.com/kaifcodec/user-scanner
+theHarvester     GPL-2.0                 https://github.com/laramies/theHarvester
+SpiderFoot       MIT                     https://github.com/smicallef/spiderfoot
+Recon-ng         GPL-3.0                 https://github.com/lanmaster53/recon-ng
+PhoneInfoga      GPL-3.0                 https://github.com/sundowndev/phoneinfoga
+ExifTool         la de Perl (Artistic    https://exiftool.org
+                 o GPL)
+Tor              BSD de 3 cláusulas      https://gitlab.torproject.org/tpo/core/tor
+Python           PSF                     https://github.com/astral-sh/python-build-standalone
+
+Los textos completos están dentro de la carpeta herramientas, junto a cada programa y a cada paquete que usan. En particular:
+- GPL-3.0 (Holehe, Recon-ng, PhoneInfoga): herramientas\recon-ng\src\LICENSE
+- GPL-2.0 (theHarvester): herramientas\theharvester\LICENSE
+- Tor y sus bibliotecas (OpenSSL, libevent, zlib): herramientas\tor\docs
+
+Cambios respecto a los originales (los hace construir.ps1):
+- SpiderFoot espera 15 segundos a cada sitio en vez de 5 (sf.py).
+- Recon-ng acepta rutas de Windows (recon/core/base.py).
+- theHarvester va sin el navegador de Playwright, que solo usa para capturas, y lee JSON con el módulo de Python en vez de ujson.
+- User Scanner va sin curl_cffi y solo se usan 44 de sus módulos de correo (la lista está en cuentas.py).
+- Con «Ocultar mi IP» activo, todos los que están hechos en Python cargan antes guardia\sitecustomize.py, que les impide salir
+  a internet si no es por Tor.
