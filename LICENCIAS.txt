@@ -5,6 +5,7 @@ Programa         Licencia                Código fuente
 ---------------  ----------------------  ------------------------------------------------------------
 Sherlock         MIT                     https://github.com/sherlock-project/sherlock
 Maigret          MIT                     https://github.com/soxoj/maigret
+Socid Extractor  MIT                     https://github.com/soxoj/socid-extractor
 Holehe           GPL-3.0                 https://github.com/megadose/holehe
 User Scanner     MIT                     https://github.com/kaifcodec/user-scanner
 theHarvester     GPL-2.0                 https://github.com/laramies/theHarvester
@@ -25,6 +26,7 @@ Cambios respecto a los originales (los hace construir.ps1):
 - SpiderFoot espera 15 segundos a cada sitio en vez de 5 (sf.py).
 - Recon-ng acepta rutas de Windows (recon/core/base.py).
 - theHarvester va sin el navegador de Playwright, que solo usa para capturas, y lee JSON con el módulo de Python en vez de ujson.
+- De Holehe solo se usan 41 de sus módulos (la lista está en panel.py).
 - User Scanner va sin curl_cffi y solo se usan 44 de sus módulos de correo (la lista está en cuentas.py).
 - Con «Ocultar mi IP» activo, todos los que están hechos en Python cargan antes guardia\sitecustomize.py, que les impide salir
   a internet si no es por Tor.

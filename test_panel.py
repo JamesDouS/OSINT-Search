@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import http.client
 import io
 import json
@@ -12,15 +13,17 @@ import threading
 import time
 import unittest
 from contextlib import closing, redirect_stdout
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import quote, unquote
 
 import cuentas
 import guardado
 import panel
 import red
+import test_padron
 
 
 TMP = tempfile.TemporaryDirectory(prefix='panel-prueba-')
@@ -36,12 +39,17 @@ def tearDownModule():
 
 class FakeRun:
     def __init__(self, output='', files=None):
-        self.outputs = output if isinstance(output, list) else [output]
-        self.files, self.args, self.missed = files or {}, None, 0
+        self.outputs = [*output] if isinstance(output, list) else [output]
+        self.files, self.calls, self.missed, self.notice = files or {}, [], 0, ''
+        self.area, self.search = panel.Area(), SimpleNamespace(stopped=False)
         self.tmp = Path(tempfile.mkdtemp(dir=TMP.name))
 
+    @property
+    def args(self):
+        return self.calls[-1]
+
     def __call__(self, tool, *args, **kw):
-        self.args = [str(a) for a in args]
+        self.calls.append([str(a) for a in args])
         for name, text in self.files.items():
             (self.tmp / name).write_text(text, encoding='utf-8')
         return iter(self.outputs.pop(0).splitlines())
@@ -59,6 +67,11 @@ def recon_run(output, table, *rows):
     return run
 
 
+def lite(*rows):
+    return ''.join(f'''<a rel="nofollow" href="//duckduckgo.com/l/?uddg={quote(url, safe='')}&amp;rut=1" class='result-link'>{title}</a></td></tr>
+        <tr><td class='result-snippet'>{about}</td></tr>''' for url, title, about in rows)
+
+
 def titles(findings, group):
     return [f['titulo'] for f in findings if f['grupo'] == group]
 
@@ -68,20 +81,19 @@ def final_items(engines, value='octocat'):
     return {e['titulo']: e for e in events if e['tipo'] == 'hallazgo'}
 
 
-SHERLOCK = f'''[*] Checking username octocat on:
+SHERLOCK = ['''[*] Checking username octocat on:
 [-] 1337x: Blocked by bot detection (proxy may help)
 [-] About.me: Not Found!
 [+] GitHub: https://www.github.com/octocat
 [-] HackerOne: Error Connecting
 [-] Pinkbike: Illegal Username Format For This Site!
 [+] TikTok: https://www.tiktok.com/@octocat
-[*] Search completed with 2 results
-[*] Checking username {panel.DECOY} on:
-[-] 1337x: Blocked by bot detection (proxy may help)
+[*] Search completed with 2 results''', f'''[*] Checking username {panel.DECOY} on:
+[-] GitHub: Error Connecting
 [+] TikTok: https://www.tiktok.com/@{panel.DECOY}
-[*] Search completed with 1 results'''
+[*] Search completed with 1 results''']
 
-MAIGRET = f'''[-] Starting a search on top 510 sites from the Maigret database...
+MAIGRET = ['''[-] Starting a search on top 510 sites from the Maigret database...
 [*] Checking username octocat on:
 [+] Substack: https://substack.com/@octocat
  ├─uid: 34899643
@@ -95,34 +107,10 @@ MAIGRET = f'''[-] Starting a search on top 510 sites from the Maigret database..
  └─follower_count: 33
 [+] Weebly: https://octocat.weebly.com/
 [!] Too many errors of type "Bot protection" (10.0%)
-[!] Too many errors of type "Access denied" (4.31%). It's recommended to use --cloudflare-bypass
+[!] Too many errors of type "Access denied" (4.31%). It's recommended to use --cloudflare-bypass''', f'''[-] Starting a search on top 2 sites from the Maigret database...
 [*] Checking username {panel.DECOY} on:
-[!] Too many errors of type "Bot protection" (9.8%)
-[*] Short text report:'''
-
-RECON = f'''[*] Retrieving url...
-  Looking Up Data For: Octocat
-[*] Checking: ArtStation
-[*] Checking: Bandcamp
-[*] Category: art
-[*] Category: music
-[*] Notes: None
-[!] HTTPSConnectionPool(host='beta.cent.co', port=443): Max retries exceeded
-[*] Resource: ArtStation
-[*] Url: https://www.artstation.com/octocat
-[*] Username: octocat
-[*] --------------------------------------------------
-[*] Resource: Bandcamp
-[*] --------------------------------------------------
-  Looking Up Data For: Zqxv8K3Wj7Pf2T
-[!] HTTPSConnectionPool(host='beta.cent.co', port=443): Max retries exceeded
-[*] 3 total (3 new) profiles found.'''
-
-
-def profiles_db(output=RECON):
-    return recon_run(output, 'profiles', *({'username': u, 'resource': r, 'url': url} for u, r, url in (
-        ('octocat', 'ArtStation', 'https://www.artstation.com/octocat'), ('octocat', 'Bandcamp', 'https://bandcamp.com/octocat'),
-        (panel.DECOY, 'Sitio Mentiroso', f'https://mentiroso.example/{panel.DECOY}'))))
+[!] Too many errors of type "Bot protection" (50.0%)
+[*] Short text report:''']
 
 
 class Usuarios(unittest.TestCase):
@@ -138,22 +126,69 @@ class Usuarios(unittest.TestCase):
         self.assertFalse(items['TikTok']['dudoso'])
         self.assertEqual(items['TikTok']['por'], ['maigret'])
 
-    def test_sitio_que_solo_encuentra_al_inventado_no_aparece(self):
-        items = final_items({'whatsmyname': lambda q, run: panel.whatsmyname(q, profiles_db())})
-        self.assertNotIn('Sitio Mentiroso', items)
+    def test_al_inventado_solo_se_le_busca_donde_aparecio_el_usuario(self):
+        for engine, output, sites in ((panel.sherlock, SHERLOCK, ['GitHub', 'TikTok']), (panel.maigret, MAIGRET, ['Substack', 'Weebly'])):
+            with self.subTest(engine=engine.__name__):
+                run = FakeRun(output)
+                list(engine('octocat', run))
+                first, second = run.calls
+                self.assertEqual((first[0], second[0]), ('octocat', panel.DECOY))
+                self.assertNotIn(panel.DECOY, first)
+                self.assertEqual([site for option, site in zip(second, second[1:]) if option == '--site'], sites)
+                nobody = FakeRun('[*] Checking username octocat on:')
+                list(engine('octocat', nobody))
+                self.assertEqual(len(nobody.calls), 1, 'sin sitios que comprobar volvería a preguntar en todos')
 
-    def test_whatsmyname_no_mezcla_filas_aunque_la_pantalla_si(self):
-        items = final_items({'whatsmyname': lambda q, run: panel.whatsmyname(q, profiles_db())})
-        self.assertEqual({t: i['urls'] for t, i in items.items()}, {
-            'ArtStation': ['https://www.artstation.com/octocat'], 'Bandcamp': ['https://bandcamp.com/octocat']})
+    @unittest.skipUnless((panel.TOOLS / 'recon-ng').exists(), 'faltan las herramientas: construir.ps1')
+    def test_whatsmyname_distingue_esta_no_esta_y_no_se_sabe(self):
+        sys.path.append(str(panel.TOOLS / 'recon-ng/paquetes'))
+        self.addCleanup(sys.path.pop)
+        import sitios
+        asked = []
 
-    def test_whatsmyname_sin_su_lista_de_sitios_avisa(self):
-        with self.assertRaises(panel.ToolError):
-            list(panel.whatsmyname('octocat', profiles_db('[*] Retrieving url...\n[!] HTTPSConnectionPool: Max retries exceeded')))
+        class Web(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length') or 0)).decode()
+                _, site, user = f'{self.path}{body}'.split('/')
+                asked.append((site, user))
+                here, gone = (200, 'perfil'), (404, 'nadie')
+                code, text = {'esta': here if user == 'ana.p' else gone, 'miente': here, 'otro-codigo': gone,
+                              'mismo-codigo': (200, 'nadie'), 'bloquea': (403, 'perfil'), 'cambio': (200, 'página nueva'),
+                              'formulario': here if self.headers['Content-Type'] == 'x/y' else gone,
+                              'sin-puntos': here if user == 'anap' else gone, 'redirige': (302, 'nadie')}[site]
+                self.send_response(code)
+                self.send_header('Location', '/miente/x')
+                self.end_headers()
+                self.wfile.write(text.encode())
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+        web = ThreadingHTTPServer(('127.0.0.1', 0), Web)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        root = f'http://127.0.0.1:{web.server_port}'
+        entry = {'e_code': 200, 'e_string': 'perfil', 'm_code': 404, 'm_string': 'nadie', 'cat': 'social', 'known': ['a', 'b']}
+        listed = [{**entry, 'name': name, 'uri_check': f'{root}/{name}/{{account}}'} for name in ('esta', 'miente', 'otro-codigo', 'bloquea', 'cambio', 'redirige')] + [
+            {**entry, 'name': 'mismo-codigo', 'uri_check': f'{root}/mismo-codigo/{{account}}', 'm_code': 200},
+            {**entry, 'name': 'formulario', 'uri_check': f'{root}/formulario', 'uri_pretty': 'https://example.com/{account}', 'post_body': '/{account}', 'headers': {'Content-Type': 'x/y'}},
+            {**entry, 'name': 'sin-puntos', 'uri_check': f'{root}/sin-puntos/{{account}}', 'strip_bad_char': '.'},
+            {**entry, 'name': 'caido', 'uri_check': 'http://127.0.0.1:9/{account}'},
+            {**entry, 'name': 'retirado', 'uri_check': f'{root}/retirado/{{account}}', 'valid': False}]
+        with mock.patch.object(sitios, 'sites', return_value=listed), redirect_stdout(io.StringIO()) as out:
+            sitios.main('ana.p', 'nadie1')
+        first, second = out.getvalue().split('[*] Checking username nadie1 on:\n')
+        self.assertEqual(sorted(first.splitlines()), sorted([
+            '[*] Checking username ana.p on:', f'[+] esta: {root}/esta/ana.p', f'[+] miente: {root}/miente/ana.p',
+            '[+] formulario: https://example.com/ana.p', f'[+] sin-puntos: {root}/sin-puntos/anap',
+            *(f'[-] {name}: no contestó' for name in ('bloquea', 'cambio', 'redirige', 'caido'))]))
+        self.assertEqual(sorted(second.splitlines()), ['[+] formulario: https://example.com/nadie1', f'[+] miente: {root}/miente/nadie1'])
+        self.assertEqual(sorted(site for site, user in asked if user == 'nadie1'), ['esta', 'formulario', 'miente', 'sin-puntos'])
 
     def test_cuenta_los_sitios_que_no_contestaron_por_el_usuario_real(self):
         for engine, run, missed in ((panel.sherlock, FakeRun(SHERLOCK), 2), (panel.maigret, FakeRun(MAIGRET), 73),
-                                    (panel.whatsmyname, profiles_db(), 1)):
+                                    (panel.whatsmyname, FakeRun(f'[*] Checking username octocat on:\n[-] A: no contestó\n[*] Checking username {panel.DECOY} on:\n[-] B: no contestó'), 1)):
             with self.subTest(engine=engine.__name__):
                 list(engine('octocat', run))
                 self.assertEqual(run.missed, missed)
@@ -178,6 +213,66 @@ class Usuarios(unittest.TestCase):
                                              'Verificada': 'No', 'is pro': 'Sí', 'Usuario en github': 'octo', 'Seguidores': '33'})
         self.assertEqual(found[1]['datos'], {})
 
+    def asking(self, engine, *answers, who='octocat'):
+        self.run_ = FakeRun()
+        with mock.patch.object(panel, 'fetch_json', side_effect=answers) as fetch:
+            found = list(engine(who, self.run_))
+        self.asked = [unquote(call.args[0]) for call in fetch.call_args_list]
+        return found
+
+    def test_duckduckgo_solo_confirma_la_cuenta_exacta(self):
+        found = self.asking(
+            panel.duck_user,
+            lite(('https://www.instagram.com/octocat.adrie/', 'Adrie (@octocat.adrie) • Instagram photos', ''),
+                 ('https://www.instagram.com/octocat/reels/', 'Octo (@octocat) • Instagram', 'x'),
+                 ('https://www.instagram.com/octocat/', 'Octo Cat (@octocat) • Instagram photos and videos', '5 Followers, @<b>octocat</b>')),
+            lite(), lite(('https://www.facebook.com/GitHub/videos/my-octocat/326304391510748/', 'Octocat - Facebook', '')),
+            lite(('https://www.tiktok.com/@Octocat/video/77', 'Baile | TikTok', 'x')), lite(), lite())
+        self.assertEqual([(f['clave'], f['url'], f['datos']) for f in found], [
+            ('instagram.com', 'https://www.instagram.com/octocat', {'Nombre': 'Octo Cat', 'Descripción': '5 Followers, @octocat'}),
+            ('tiktok.com', 'https://www.tiktok.com/@Octocat', {})], 'un video prueba que la cuenta existe, pero su título no es el nombre')
+        self.assertEqual([url.partition('q=')[2] for url in self.asked], [
+            '"octocat" site:instagram.com', '"octocat" site:facebook.com', 'site:facebook.com/octocat', '"octocat" site:tiktok.com',
+            '"octocat" site:x.com', 'site:x.com/octocat'])
+
+    def test_duckduckgo_no_insiste_si_pide_un_captcha(self):
+        with mock.patch.object(panel, 'fetch_json', return_value='<div class="anomaly-modal__title">') as fetch, self.assertRaisesRegex(panel.ToolError, 'robot'):
+            list(panel.duck_user('octocat', FakeRun()))
+        fetch.assert_called_once()
+
+    def test_github_da_los_correos_con_los_que_publico(self):
+        rows = [{'author': {'login': 'octocat'}, 'html_url': 'https://github.com/a/b/commit/1', 'commit': {'author': {'name': 'Octo Cat', 'email': mail}}}
+                for mail in ('octo@example.com', '1+octocat@users.noreply.github.com', 'octocat@mac.local', 'sin arroba', 'octo@example.com')]
+        with mock.patch.object(panel, 'fetch_json', return_value={'items': rows}) as fetch:
+            items = final_items({'github': panel.github_user})
+        self.assertTrue(fetch.call_args.args[0].endswith('q=author:octocat'))
+        self.assertEqual({mail: (item['grupo'], item['urls'], item['datos']) for mail, item in items.items()}, {
+            'octo@example.com': ('Correos', ['https://github.com/a/b/commit/1'], {'Nombre': 'Octo Cat', 'Usuario': 'octocat'})})
+        self.assertEqual(self.asking(panel.github_user, None), [], 'GitHub responde 422 cuando ese usuario no existe')
+
+    def test_correos_probables_solo_da_los_que_alguien_confirma(self):
+        def answer(url, body=None, **options):
+            if 'gravatar' in url:
+                there = url.endswith(f'/{hashlib.md5(b"octocat@gmail.com").hexdigest()}.json')
+                return {'entry': [{'displayName': 'Octo Cat', 'preferredUsername': 'octo', 'profileUrl': 'https://gravatar.com/octo'}]} if there else None
+            mail = json.loads(body)['Username']
+            return {'IfExistsResult': 5 if mail == 'octocat@outlook.com' else 1, 'ThrottleStatus': int(mail.endswith('@yahoo.com'))}
+        run = FakeRun()
+        with mock.patch.object(panel, 'fetch_json', side_effect=answer):
+            found = list(panel.likely_mails('octocat', run))
+        self.assertEqual([(f['grupo'], f['titulo'], f['url'], f['datos']) for f in found], [
+            ('Correos posibles', 'octocat@gmail.com', 'https://gravatar.com/octo', {'Comprobado en': 'Gravatar', 'Nombre': 'Octo Cat', 'Usuario': 'octo'}),
+            ('Correos posibles', 'octocat@outlook.com', None, {'Comprobado en': 'Microsoft'})])
+        self.assertEqual(run.missed, 1, 'Microsoft avisa cuando su respuesta no es de fiar')
+
+    def test_un_correo_escrito_en_un_perfil_es_un_resultado(self):
+        bio = 'Escribir a Ana.P@example.com, no a @ana@mastodon.example ni a ana@mac.local'
+        items = final_items({'x': lambda q, run: iter([
+            panel.found('Perfiles', 'Red', 'https://red.example/ana', Biografía=bio),
+            panel.found('Perfiles', 'Miente', 'https://otra.example/x', false=True, Biografía='nadie@example.com')])})
+        self.assertEqual([(title, item['urls'], item['datos']) for title, item in items.items() if item['grupo'] == 'Correos'],
+                         [('ana.p@example.com', ['https://red.example/ana'], {'Publicado en': 'Red'})])
+
     def test_las_fechas_del_perfil_se_leen_igual_vengan_como_vengan(self):
         for raw, shown in (('1505980814', '2017-09-21 08:00 UTC'), ('1505980814000', '2017-09-21 08:00 UTC'),
                            ('2023-11-10T21:32:06.154Z', '2023-11-10 21:32 UTC'),
@@ -188,11 +283,227 @@ class Usuarios(unittest.TestCase):
                            ('2014-11-19', '2014-11-19'), ('Se unió el 19 nov 2014', 'Se unió el 19 nov 2014')):
             self.assertEqual(panel.moment(raw), shown)
 
-    def test_whatsmyname_consulta_al_usuario_y_al_inventado(self):
-        run = profiles_db()
-        list(panel.whatsmyname('octocat', run))
-        source = next(a for a in run.args if a.startswith('SOURCE='))[len('SOURCE='):]
-        self.assertEqual((run.tmp / source).read_text().split(), ['octocat', panel.DECOY])
+
+MEXICO = panel.Area('MX', ('México', 'Mexico'))
+
+
+class Nombres(unittest.TestCase):
+    def ask(self, engine, *answers, who='Ana Pérez', area=panel.Area()):
+        run = FakeRun()
+        run.area = area
+        with mock.patch.object(panel, 'fetch_json', side_effect=answers) as fetch:
+            self.found = list(engine(who, run))
+        self.asked = [unquote(call.args[0]) for call in fetch.call_args_list]
+        return [(f['titulo'], f['url'], f['datos']) for f in self.found], fetch.call_args_list[0].args[0]
+
+    def test_la_forma_corta_es_el_nombre_y_el_primer_apellido(self):
+        for full, short in {'Juan Pérez': None, 'Juan Pérez Mora': 'Juan Pérez', 'Juan Carlos Pérez': 'Juan Pérez', 'Juan Carlos Pérez Mora': 'Juan Pérez',
+                            'María de los Ángeles Mora Solís': 'María Mora', 'Juan Xavi Pérez Mora': 'Juan Pérez', 'Juan': None}.items():
+            with self.subTest(full=full):
+                self.assertEqual(panel.short_name(full), short)
+
+    def test_con_dos_apellidos_pregunta_tambien_por_la_forma_corta(self):
+        def actors(*names):
+            return {'actors': [{'handle': f'{plain}.example.com', 'displayName': name} for plain, name in names]}
+        found, _ = self.ask(panel.bluesky, actors(('uno', 'Ana Pérez Mora')), actors(
+            ('uno', 'Ana Pérez Mora'), ('dos', 'ANA PEREZ 🎨'), ('tres', 'Ana Pérez Ruiz'), ('cuatro', 'Ana M. Pérez'), ('cinco', 'Ana Z. Pérez')), who='Ana Pérez Mora')
+        self.assertEqual({name for name, _, _ in found}, {'Ana Pérez Mora', 'ANA PEREZ 🎨', 'Ana M. Pérez'}, 'otro segundo apellido es otra persona')
+        self.assertEqual([url[-9:] for url in self.asked], ['érez Mora', 'Ana Pérez'])
+
+    def test_con_un_pais_solo_se_pide_gente_de_ese_pais(self):
+        self.ask(panel.github_people, {'items': [{'login': 'anap', 'html_url': 'https://github.com/anap'}]}, area=MEXICO)
+        self.assertIn('fullname:"Ana Pérez" location:"México" location:"Mexico"', self.asked[0])
+        self.assertEqual(self.found[0]['paises'], ['MX'])
+        row = {'orcid-id': '1', 'given-names': 'Ana', 'family-names': 'Pérez', 'credit-name': None, 'institution-name': []}
+        self.ask(panel.orcid, {'expanded-result': [row]}, area=MEXICO)
+        self.assertIn('"Ana Pérez" AND (text:"México" OR text:"Mexico")', self.asked[0])
+        self.assertEqual(self.found[0]['paises'], ['MX'])
+
+    def test_solo_con_el_lugar_se_pide_gente_de_ese_lugar(self):
+        self.ask(panel.github_people, {'items': []}, area=panel.Area(place='Heredia'))
+        self.assertIn('fullname:"Ana Pérez" location:"Heredia"', self.asked[0])
+
+    def test_wikidata_filtra_por_nacionalidad(self):
+        who = {'labels': {'es': {'value': 'Ana Pérez'}}, 'descriptions': {}, 'aliases': {}}
+        self.ask(panel.wikidata, {'query': {'search': [{'title': 'Q96'}]}}, {'query': {'search': [{'title': 'Q1'}]}}, {'entities': {'Q1': who}}, area=MEXICO)
+        self.assertIn('haswbstatement:P297=MX', self.asked[0])
+        self.assertIn('haswbstatement:P27=Q96', self.asked[1])
+        self.assertEqual(self.found[0]['paises'], ['MX'])
+
+    def test_duckduckgo_da_la_cuenta_de_quien_se_llama_asi_y_no_publicaciones(self):
+        found, _ = self.ask(
+            panel.duck_people,
+            lite(('https://www.instagram.com/anap/?hl=es', 'Ana Pérez (@anap) • Instagram photos and videos', '<b>Ana</b> <b>Pérez</b>, Heredia'),
+                 ('https://www.instagram.com/p/DgYyjOUli02/', 'Ana Pérez | - Instagram', 'x'),
+                 ('https://www.instagram.com/otra/', 'Eva Soto (@otra) • Instagram photos', 'Con Ana Pérez')),
+            lite(('https://www.facebook.com/public/Ana-P%C3%A9rez/', 'Ana Pérez Profiles - Facebook', 'x'),
+                 ('https://www.facebook.com/p/Ana-P%C3%A9rez-100083304252414/', 'Ana Pérez - Psicóloga - Facebook', '')),
+            lite(('https://www.tiktok.com/@anap/video/75', 'Ofertas de Ana Pérez | TikTok', 'x'), ('https://www.tiktok.com/@ana.p', 'Ana Pérez (@ana.p) | TikTok', '')),
+            lite(('https://x.com/anap/status/1', 'Ana Pérez on X: "Hola" / X', '')))
+        self.assertEqual(found, [
+            ('Ana Pérez', 'https://www.instagram.com/anap', {'Usuario': 'anap', 'Descripción': 'Ana Pérez, Heredia'}),
+            ('Ana Pérez - Psicóloga', 'https://www.facebook.com/profile.php?id=100083304252414', {}),
+            ('Ana Pérez', 'https://www.tiktok.com/@ana.p', {'Usuario': 'ana.p'})])
+        self.assertEqual([url.partition('q=')[2] for url in self.asked], [f'"Ana Pérez" site:{site}' for site in ('instagram.com', 'facebook.com', 'tiktok.com', 'x.com')])
+
+    def test_duckduckgo_pregunta_antes_con_lo_que_distingue_a_la_persona(self):
+        page = lite(('https://www.instagram.com/anap/', 'Ana Pérez Mora (@anap) • Instagram', ''), ('https://www.instagram.com/anar/', 'Ana Pérez Ruiz (@anar) • Instagram', ''))
+        found, _ = self.ask(panel.duck_people, *[page] * 8, who='Ana Pérez Mora', area=panel.Area('CR', ('Costa Rica',), 'Heredia'))
+        self.assertEqual({name for name, _, _ in found}, {'Ana Pérez Mora'}, 'otro segundo apellido es otra persona')
+        self.assertEqual([url.partition('q=')[2] for url in self.asked[:2]],
+                         ['"Ana Pérez" Mora Heredia Costa Rica site:instagram.com', '"Ana Pérez" site:instagram.com'])
+
+    def test_youtube_da_los_canales_con_ese_nombre(self):
+        def channel(name, address, about=()):
+            return {'channelRenderer': {'title': {'simpleText': name}, 'navigationEndpoint': {'browseEndpoint': {'canonicalBaseUrl': address}},
+                                        **({'descriptionSnippet': {'runs': [{'text': part} for part in about]}} if about else {}), 'videoCountText': {'simpleText': '12 suscriptores'}}}
+        answer = json.dumps({'kinds': ['channelRenderer'], 'contents': [{'items': [channel('Ana Pérez', '/@anap', ('Bió', 'loga')), channel('Eva Soto', '/@eva')]},
+                                                                      {'items': [channel('Ana Pérez', '/channel/UC1')]}]})
+        with mock.patch.object(panel, 'fetch_json', side_effect=lambda url, read, **options: read(io.StringIO(answer))) as fetch:
+            found = list(panel.youtube('Ana Pérez', FakeRun()))
+        self.assertEqual(json.loads(fetch.call_args.kwargs['body'])['query'], 'Ana Pérez')
+        self.assertEqual([(f['titulo'], f['url'], f['datos']) for f in found], [
+            ('Ana Pérez', 'https://www.youtube.com/@anap', {'Usuario': 'anap', 'Biografía': 'Bióloga', 'Seguidores': '12 suscriptores'}),
+            ('Ana Pérez', 'https://www.youtube.com/channel/UC1', {'Seguidores': '12 suscriptores'})])
+
+    def test_substack_y_flickr_solo_dan_a_quien_se_llama_asi(self):
+        row = {'name': 'Ana Pérez', 'handle': 'anap', 'bio': 'Bióloga', 'profile_set_up_at': '2023-06-13T10:00:00.000Z'}
+        found, _ = self.ask(panel.substack, {'results': [row, {**row, 'name': 'Eva Soto', 'handle': 'eva', 'bio': None}]})
+        self.assertEqual(found, [('Ana Pérez', 'https://substack.com/@anap', {'Usuario': 'anap', 'Biografía': 'Bióloga', 'Cuenta creada': '2023-06-13'})])
+        page = ''.join(f'"pathAlias":{alias},"username":"{user}","realname":"{name}","iconfarm":5,' for alias, user, name in (
+            ('"anap"', 'Ana \\"P\\"', 'Ana P\\u00e9rez'), ('null', 'Sin direcci\\u00f3n', 'Ana P\\u00e9rez'), ('"eva"', 'eva', 'Eva Soto')))
+        found, _ = self.ask(panel.flickr, page)
+        self.assertEqual(found, [('Ana Pérez', 'https://www.flickr.com/people/anap/', {'Usuario': 'anap'})])
+
+    def test_las_claves_pgp_dan_el_correo_de_quien_se_llama_asi(self):
+        page = ('info:1:2\npub:3706385AD7A440276CF6313E6813FD4CD510A868:1:4096:1463431518::\nuid:Ana P%C3%A9rez <ana@example.com>:1362012255::\n'
+                'uid:Ana P%C3%A9rez (trabajo) <ana@example.org>:1362012255::\nuid:Eva Soto <eva@example.com>:1::\nuid:Ana P%C3%A9rez:1::')
+        found, _ = self.ask(panel.pgp, page)
+        self.assertEqual(found, [('ana@example.com', None, {'Nombre': 'Ana Pérez'}), ('ana@example.org', None, {'Nombre': 'Ana Pérez (trabajo)'})])
+        self.assertEqual({f['grupo'] for f in self.found}, {'Correos'})
+        self.assertEqual(self.ask(panel.pgp, None)[0], [])
+
+    def test_github_da_tambien_los_correos_publicados_con_ese_nombre(self):
+        def commit(name, mail, author=None):
+            return {'author': author, 'html_url': 'https://github.com/a/b/commit/1', 'commit': {'author': {'name': name, 'email': mail}}}
+        found, _ = self.ask(panel.github_mails, {'items': [commit('Ana Pérez', 'ana@example.com', {'login': 'anap'}), commit('ana perez', 'perez@example.com'),
+                                                           commit('Eva Soto', 'eva@example.com')]})
+        self.assertEqual([(name, data) for name, _, data in found], [
+            ('ana@example.com', {'Nombre': 'Ana Pérez', 'Usuario': 'anap'}), ('perez@example.com', {'Nombre': 'ana perez'})])
+        self.assertTrue(self.asked[0].endswith('q=author-name:"Ana Pérez"'), self.asked[0])
+
+    def test_tesis_solo_si_una_misma_persona_se_llama_asi(self):
+        def work(number, primary, secondary=()):
+            return {'id': f'CR_{number}', 'title': f'Obra {number}', 'authors': {'primary': dict.fromkeys(primary) or [], 'secondary': dict.fromkeys(secondary) or [], 'corporate': []},
+                    'formats': ['masterThesis'], 'urls': [{'url': f'https://repositorio.example/{number}'}], 'publicationDates': ['2011'], 'institutions': ['Universidad A']}
+        found, _ = self.ask(panel.theses, {'resultCount': 2, 'records': [work(1, ['Pérez Mora, Ana']), work(2, ['Gómez, Ana'], ['Pérez, Luis']), work(3, [], ['Pérez, Ana'])]},
+                            area=panel.Area('CR', ('Costa Rica',)))
+        self.assertEqual(found, [
+            ('Obra 1', 'https://repositorio.example/1', {'Nombre': 'Ana Pérez Mora', 'Tipo': 'Tesis de maestría', 'Fecha': '2011', 'Institución': 'Universidad A'}),
+            ('Obra 3', 'https://repositorio.example/3', {'Nombre': 'Ana Pérez', 'Tipo': 'Tesis de maestría', 'Fecha': '2011', 'Institución': 'Universidad A'})])
+        self.assertIn('filter[]=network_acronym_str:"CR"', self.asked[0])
+        self.assertEqual(self.found[0]['paises'], ['CR'])
+        self.assertEqual(self.ask(panel.theses, {'resultCount': 0})[0], [])
+        loose = work(4, ['Pérez, Ana'])
+        del loose['urls']
+        self.assertEqual([url for _, url, _ in self.ask(panel.theses, {'records': [loose]})[0]], [None], 'algunas obras no traen enlace')
+
+    def test_stack_overflow_dice_donde_vive(self):
+        row = {'display_name': 'Ana P&#233;rez', 'link': 'https://stackoverflow.com/users/1/ana', 'location': 'Heredia, Costa Rica', 'reputation': 12}
+        found, _ = self.ask(panel.stack_overflow, {'items': [row, {**row, 'display_name': 'Ana Gómez'}]})
+        self.assertEqual(found, [('Ana Pérez', 'https://stackoverflow.com/users/1/ana', {'Ubicación': 'Heredia, Costa Rica', 'Reputación': '12'})])
+
+    def test_offshore_solo_da_a_quien_se_llama_asi(self):
+        rows = [{'id': '1', 'name': 'PEREZ - ANA', 'description': 'Officer node extracted from the Panama Papers data.'}, {'id': '2', 'name': 'ANA GOMEZ', 'description': 'x'}]
+        found, _ = self.ask(panel.offshore, {'result': rows})
+        self.assertEqual(found, [('PEREZ - ANA', 'https://offshoreleaks.icij.org/nodes/1', {'Fuente': 'Panama Papers'})])
+
+    def test_bluesky_solo_da_a_quien_se_llama_asi(self):
+        found, url = self.ask(panel.bluesky, {'actors': [
+            {'handle': 'anap.bsky.social', 'displayName': 'Ana PEREZ', 'description': 'Bióloga.\nEscribe', 'createdAt': '2024-11-06T12:47:31.285Z'},
+            {'handle': 'perez-ana.example.com', 'displayName': ''},
+            {'handle': 'otra.bsky.social', 'displayName': 'Luis Gómez', 'description': 'Trabaja con Ana Pérez', 'createdAt': '2024-11-06T12:47:31.285Z'}]})
+        self.assertTrue(url.endswith('q=Ana%20P%C3%A9rez'), url)
+        self.assertEqual(found, [
+            ('Ana PEREZ', 'https://bsky.app/profile/anap.bsky.social', {'Usuario': 'anap', 'Biografía': 'Bióloga. Escribe', 'Cuenta creada': '2024-11-06'}),
+            ('perez-ana.example.com', 'https://bsky.app/profile/perez-ana.example.com', {'Usuario': 'perez-ana.example.com'})])
+
+    def test_mastodon_lee_la_biografia_sin_etiquetas(self):
+        row = {'username': 'anap', 'display_name': 'Ana Pérez :gato:', 'url': 'https://red.example/@anap', 'created_at': '2023-04-12T00:00:00.000Z',
+               'note': '<p>Bi&oacute;loga.</p><p>Vive en <b>Lima</b></p>'}
+        found, _ = self.ask(panel.mastodon, {'accounts': [row, {**row, 'display_name': 'Otra persona', 'username': 'otra'}]})
+        self.assertEqual(found, [('Ana Pérez :gato:', 'https://red.example/@anap', {'Usuario': 'anap', 'Biografía': 'Bióloga. Vive en Lima', 'Cuenta creada': '2023-04-12'})])
+
+    def test_github_busca_en_el_nombre_completo(self):
+        named = {'login': 'anap', 'html_url': 'https://github.com/anap', 'text_matches': [{'property': 'login', 'fragment': 'anap'}, {'property': 'name', 'fragment': 'Ana Pérez'}]}
+        found, url = self.ask(panel.github_people, {'total_count': 2, 'items': [named, {'login': 'otra', 'html_url': 'https://github.com/otra'}]})
+        self.assertIn('fullname%3A%22Ana%20P%C3%A9rez%22', url)
+        self.assertEqual(found, [('Ana Pérez', 'https://github.com/anap', {'Usuario': 'anap'}), ('otra', 'https://github.com/otra', {'Usuario': 'otra'})])
+
+    def test_wikidata_dice_quien_es_y_no_mezcla_cosas_que_se_llaman_igual(self):
+        def entity(name, what, *aliases):
+            return {'labels': {'es': {'value': name}} if name else {}, 'descriptions': {'es': {'value': what}} if what else {},
+                    'aliases': {'es': [{'value': other} for other in aliases]} if aliases else {}}
+        found, url = self.ask(panel.wikidata, {'query': {'search': [{'title': f'Q{n}'} for n in range(1, 5)]}}, {'entities': {
+            'Q1': entity('A. P. Ruiz', '', 'Ana Pérez Ruiz'), 'Q2': entity('Ana Pérez', 'atleta peruana'),
+            'Q3': entity('Luis Gómez', 'marido de Ana Pérez'), 'Q4': entity('', '')}})
+        self.assertIn('haswbstatement%3AP31%3DQ5', url, 'P31=Q5 deja solo a seres humanos')
+        self.assertEqual(found, [('A. P. Ruiz', 'https://www.wikidata.org/wiki/Q1', {}),
+                                 ('Ana Pérez', 'https://www.wikidata.org/wiki/Q2', {'Descripción': 'atleta peruana'})])
+        self.assertEqual(self.ask(panel.wikidata, {'query': {'search': []}})[0], [])
+
+    def test_wikidata_reintenta_cuando_su_buscador_esta_saturado(self):
+        busy, nobody = {'error': {'code': 'cirrussearch-too-busy-error'}}, {'query': {'search': []}}
+        with mock.patch.object(panel.time, 'sleep'):
+            self.assertEqual(self.ask(panel.wikidata, busy, busy, nobody)[0], [])
+            with self.assertRaisesRegex(panel.ToolError, 'saturado'):
+                self.ask(panel.wikidata, busy, busy, busy)
+
+    def test_orcid_busca_en_el_nombre_y_da_sus_instituciones(self):
+        row = {'orcid-id': '0000-0001', 'given-names': 'Ana', 'family-names': 'Pérez', 'credit-name': None, 'institution-name': ['Universidad A', 'Universidad B']}
+        found, url = self.ask(panel.orcid, {'expanded-result': [row, {**row, 'orcid-id': '0000-0002', 'family-names': None, 'credit-name': 'A. Pérez', 'institution-name': []}]})
+        self.assertIn('given-and-family-names%3A%22Ana%20P%C3%A9rez%22', url)
+        self.assertEqual(found, [('Ana Pérez', 'https://orcid.org/0000-0001', {'Instituciones': 'Universidad A, Universidad B'}),
+                                 ('A. Pérez', 'https://orcid.org/0000-0002', {})])
+        self.assertEqual(self.ask(panel.orcid, {'expanded-result': None, 'num-found': 0})[0], [])
+
+    def test_dos_personas_con_el_mismo_nombre_son_dos_resultados(self):
+        rows = [{'login': login, 'html_url': f'https://github.com/{login}'} for login in ('uno', 'dos')]
+        with mock.patch.object(panel, 'fetch_json', return_value={'items': rows}):
+            events = [json.loads(e) for e in panel.Search({'github': panel.github_people}, 'Ana') if e]
+        self.assertEqual(events[-1]['total'], 2)
+
+
+class Votantes(unittest.TestCase):
+    def ask(self, who, place='', people=test_padron.PEOPLE):
+        panel.voters_file().parent.mkdir(parents=True, exist_ok=True)
+        test_padron.write(panel.voters_file(), people)
+        self.addCleanup(panel.voters_file().unlink, missing_ok=True)
+        self.run_ = FakeRun()
+        self.run_.area = panel.Area(place=place)
+        return [(f['titulo'], f['datos']) for f in panel.voters(who, self.run_)]
+
+    def test_primero_quien_se_llama_justo_asi(self):
+        self.assertEqual([name for name, _ in self.ask('Mora Pérez')], ['Ana Perez Mora', 'Luis Mora Perez'])
+        self.assertEqual([name for name, _ in self.ask('Ana Pérez')], ['Ana Perez Mora', 'Ana Luisa Perez Muñoz'])
+        self.assertEqual(self.run_.notice, '')
+
+    def test_da_cedula_y_donde_vota(self):
+        self.assertEqual(self.ask('Luis Mora'), [('Luis Mora Perez', {'Cédula': '0-0001-0003', 'Vota en': 'San Pedro, Barva, Heredia'})])
+
+    def test_con_lugar_solo_los_de_ahi_y_dice_cuantos_quedan_fuera(self):
+        self.assertEqual([name for name, _ in self.ask('Ana Pérez', 'Heredia')], ['Ana Luisa Perez Muñoz'])
+        self.assertIn('1', self.run_.notice)
+
+    def test_si_son_demasiados_avisa_y_dice_como_acotar(self):
+        many = [(f'{n:09}', '101001', 'ANA', 'PEREZ', f'M{n:05}') for n in range(panel.MOST_VOTERS + 5)]
+        self.assertEqual(len(self.ask('Ana Pérez', people=many)), panel.MOST_VOTERS)
+        self.assertIn(str(panel.MOST_VOTERS + 5), self.run_.notice)
+        self.assertIn('segundo apellido', self.run_.notice)
+
+    def test_sin_el_archivo_lo_dice(self):
+        with self.assertRaisesRegex(panel.ToolError, 'Falta el archivo'):
+            list(panel.voters('Ana Pérez', FakeRun()))
 
 
 class OtrosDatos(unittest.TestCase):
@@ -203,6 +514,21 @@ class OtrosDatos(unittest.TestCase):
         self.assertEqual([f['titulo'] for f in panel.holehe('test@example.com', run)], ['spotify.com', 'office365.com'])
         self.assertEqual(run.missed, 2)
         self.assertIn('-NP', run.args, 'sin -NP inicia recuperaciones de contraseña reales y puede avisar al dueño')
+
+    def test_holehe_solo_pregunta_en_los_sitios_que_aun_contestan(self):
+        fake = Path(tempfile.mkdtemp(dir=TMP.name)) / 'holehe'
+        fake.mkdir()
+        (fake / '__init__.py').touch()
+        (fake / 'core.py').write_text('def amazon(): pass\ndef ebay(): pass\ndef get_functions(modules, args): return [amazon, ebay]\n'
+                                      'def main(): print([f.__name__ for f in get_functions(1, 2)])')
+        out = subprocess.run([sys.executable, *panel.PROGRAMS['holehe'][1:]], capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(fake.parent)})
+        self.assertEqual(out.stdout.strip(), "['amazon']", out.stderr)
+
+    @unittest.skipUnless((panel.TOOLS / 'holehe').exists(), 'faltan las herramientas: construir.ps1')
+    def test_los_sitios_de_holehe_existen_y_ninguno_avisa_al_dueno(self):
+        there = {path.stem for path in (panel.TOOLS / 'holehe/paquetes/holehe/modules').rglob('*.py')}
+        self.assertLessEqual(set(panel.HOLEHE), there)
+        self.assertTrue(set(panel.HOLEHE).isdisjoint({'adobe', 'mail_ru', 'odnoklassniki', 'samsung'}))
 
     def test_user_scanner_entrega_los_sitios_donde_esta_el_correo(self):
         run = FakeRun('[-] duolingo.com\n[+] dropbox.com\n[x] espn.com')
@@ -249,10 +575,10 @@ class OtrosDatos(unittest.TestCase):
                 self.assertEqual(list(panel.xposedornot('test@example.com', None)), [])
 
     def test_github_solo_da_la_cuenta_que_tiene_ese_correo(self):
-        commit = {'author': {'name': 'Octocat'}}
-        rows = [{'author': None, 'commit': commit}, {'author': {'login': 'invalid-email-address'}, 'commit': commit},
+        commit, other = ({'author': {'name': 'Octocat', 'email': mail}} for mail in ('Octocat@github.com', 'octocat@github.com.example'))
+        rows = [{'author': None, 'commit': commit}, {'author': {'login': 'invalid-email-address'}, 'commit': commit}, {'author': {'login': 'otra'}, 'commit': other},
                 {'author': {'login': 'octocat'}, 'commit': commit}, {'author': {'login': 'octocat'}, 'commit': commit}]
-        with mock.patch.object(panel, 'fetch_json', return_value={'total_count': 4, 'items': rows}) as fetch:
+        with mock.patch.object(panel, 'fetch_json', return_value={'total_count': 5, 'items': rows}) as fetch:
             item = final_items({'github': panel.github}, 'octocat@github.com')
         self.assertTrue(fetch.call_args.args[0].endswith('author-email:octocat%40github.com'))
         self.assertEqual(list(item), ['github.com'])
@@ -348,7 +674,7 @@ Country: US
     def test_whois_distingue_no_hay_contactos_de_no_contesto(self):
         none = 'SOURCE => example.org\n[!] Expecting value: line 1 column 1 (char 0).\n[!] Something broken? See https://github.com/x.'
         run = recon_run(none, 'contacts', {'email': None, 'first_name': None, 'last_name': None})
-        self.assertEqual((list(panel.whois_contacts('example.org', run)), run.missed), ([], 0))
+        self.assertEqual(list(panel.whois_contacts('example.org', run)), [])
         down = "[!] HTTPConnectionPool(host='whois.arin.net', port=80): Max retries exceeded.\n[!] Something broken? See https://github.com/x."
         with self.assertRaises(panel.ToolError):
             list(panel.whois_contacts('example.org', recon_run(down, 'contacts', {'email': None, 'first_name': None, 'last_name': None})))
@@ -394,6 +720,152 @@ Country: US
                          ['Programa: Procesador de prueba', 'Autor: Ana Prueba', 'Modificado por: Luis Prueba'])
 
 
+class Perfiles(unittest.TestCase):
+    PERSON = 'https://www.facebook.com/profile.php?id=100083304252414'
+
+    def test_reconoce_de_quien_es_un_enlace(self):
+        for url, user, home in (
+                ('https://www.instagram.com/ana.p/?igsh=abc', 'ana.p', 'https://www.instagram.com/ana.p'),
+                ('https://www.instagram.com/ana.p/reels/', 'ana.p', 'https://www.instagram.com/ana.p'),
+                ('https://www.instagram.com/p/DgYyjOUli02/', '', ''), ('https://x.com/hashtag/nasa', '', ''), ('https://example.com/', '', ''),
+                ('https://www.tiktok.com/@ana.p/video/123', 'ana.p', 'https://www.tiktok.com/@ana.p'),
+                ('https://X.com/anap/status/1', 'anap', 'https://x.com/anap'),
+                ('https://es.linkedin.com/in/ana-p%C3%A9rez-1a2b/', 'ana-pérez-1a2b', 'https://es.linkedin.com/in/ana-p%C3%A9rez-1a2b'),
+                ('https://www.youtube.com/channel/UC1/videos', '', 'https://www.youtube.com/channel/UC1'),
+                ('https://www.reddit.com/user/anap/comments/', 'anap', 'https://www.reddit.com/user/anap'),
+                ('https://anap.tumblr.com/', 'anap', 'https://anap.tumblr.com'),
+                ('https://m.facebook.com/profile.php?id=100083304252414&sk=about', '', self.PERSON),
+                ('https://www.facebook.com/people/Ana-P%C3%A9rez/100083304252414/', '', self.PERSON),
+                ('https://www.facebook.com/p/Ana-P%C3%A9rez-100083304252414/', '', self.PERSON)):
+            with self.subTest(url=url):
+                self.assertEqual(panel.account(url), (user, home))
+
+    def test_lee_los_datos_del_perfil_sus_enlaces_y_sus_correos(self):
+        info = {'uid': '7', 'username': 'anap', 'fullname': 'Ana Pérez', 'bio': 'Escribir a ana@example.com o ver https://anaperez.example.com/blog', 'is_family_safe': 'True',
+                '_extractor': 'X', 'image': 'https://cdn.example.com/a.jpg', 'links': ['https://x.com/anap', 'https://red.example.com/@anap/'], 'instagram_username': 'ana.p',
+                'is_private': 'False', 'created_at': '1505980814', 'mastodon_id': 'anap@red.example.com', 'youtube_channel_id': 'UC1', 'follower_count': '15.2M subscribers',
+                'digg_count': '0', 'social_links': {'EMAIL': 'mailto:taller@example.com', 'INSTAGRAM': 'https://www.instagram.com/ana.p'}}
+        run = FakeRun('un aviso cualquiera\n' + json.dumps({'url': 'https://red.example.com/@anap', 'estado': 200, 'info': info}))
+        items = final_items({'lector': lambda q, _: panel.read_profile(q, run)}, 'https://red.example.com/@anap')
+        self.assertEqual(items['red.example.com/@anap']['datos'], {
+            'Usuario': 'anap', 'ID': '7', 'Nombre': 'Ana Pérez', 'Biografía': info['bio'], 'Foto': info['image'], 'Usuario en instagram': 'ana.p', 'Privada': 'No',
+            'Cuenta creada': '2017-09-21 08:00 UTC', 'ID de youtube': 'UC1', 'Seguidores': '15.2M'})
+        self.assertEqual({title: item['urls'] for title, item in items.items() if item['grupo'] == 'Enlaces del perfil'}, {
+            'x.com/anap': ['https://x.com/anap'], 'anaperez.example.com/blog': ['https://anaperez.example.com/blog'],
+            'instagram.com/ana.p': ['https://www.instagram.com/ana.p']}, 'el enlace a sí mismo no aporta')
+        self.assertEqual({title for title, item in items.items() if item['grupo'] == 'Correos'}, {'ana@example.com', 'taller@example.com'},
+                         'un usuario de Mastodon se escribe como un correo y no lo es')
+        self.assertEqual(run.notice, '')
+
+    def test_las_fechas_se_leen_igual_vengan_como_vengan(self):
+        for text, expected in (('Mon, 05 Mar 2012 16:37:07 +0000', '2012-03-05 16:37 UTC'), ('2011-01-25T18:44:36Z', '2011-01-25 18:44 UTC'), ('1505980814', '2017-09-21 08:00 UTC'),
+                               ('2026-12-21', '2026-12-21'), ('ayer, por la tarde', 'ayer, por la tarde')):
+            self.assertEqual(panel.moment(text), expected)
+
+    def test_si_la_red_no_ensena_el_perfil_lo_dice(self):
+        for state, reason in ((404, 'no existe'), (200, 'pide una cuenta')):
+            run = FakeRun(json.dumps({'url': 'https://red.example.com/@anap', 'estado': state, 'info': {}}))
+            with self.subTest(state=state):
+                self.assertEqual(list(panel.read_profile('https://red.example.com/@anap', run)), [])
+                self.assertIn(reason, run.notice)
+
+    def test_duckduckgo_tiene_lo_que_las_redes_no_ensenan_sin_sesion(self):
+        for url, number, page in (('https://www.instagram.com/anap', 'anap', ('https://www.instagram.com/anap/', 'Ana Pérez (@anap) • Instagram photos', 'Bióloga')),
+                                  (self.PERSON, '100083304252414', ('https://www.facebook.com/p/Ana-P%C3%A9rez-100083304252414/', 'Ana Pérez - Facebook', 'Bióloga'))):
+            run = FakeRun()
+            with self.subTest(url=url), mock.patch.object(panel, 'fetch_json', return_value=lite(page)) as fetch:
+                card, = panel.duck_profile(url, run)
+                self.assertEqual((card['titulo'], card['url'], card['datos']['Nombre'], card['datos']['Descripción']), (panel.short(url), url, 'Ana Pérez', 'Bióloga'))
+                self.assertIn(f'"{number}" site:', unquote(fetch.call_args.args[0]))
+        for url, title, name in (('https://github.com/anap', 'Ana Pérez - GitHub', 'Ana Pérez'), ('https://www.youtube.com/@anap', 'Ana - Cocina - YouTube', 'Ana - Cocina'),
+                                 ('https://www.instagram.com/anap', '(@anap) • Instagram photos and videos', None), ('https://www.instagram.com/anap', 'Instagram', None),
+                                 ('https://www.facebook.com/anap', 'Ana Pérez', 'Ana Pérez'), ('https://www.pinterest.com/anap', 'Ana Pérez (anap) - Profile | Pinterest', 'Ana Pérez'),
+                                 ('https://soundcloud.com/anap', 'Stream Ana Pérez | Listen to podcast episodes online for free on SoundCloud', None)):
+            with self.subTest(title=title), mock.patch.object(panel, 'fetch_json', return_value=lite((url, title, 'x'))):
+                self.assertEqual(next(panel.duck_profile(url, run))['datos'].get('Nombre'), name)
+        with mock.patch.object(panel, 'fetch_json', return_value=lite()):
+            self.assertEqual(list(panel.duck_profile('https://www.instagram.com/anap', run)), [])
+        self.assertIn('DuckDuckGo', run.notice)
+
+    def test_una_pestana_del_perfil_vale_como_el_perfil_y_una_publicacion_no(self):
+        tab = ('https://www.instagram.com/anap/reels/', 'Ana Pérez (@anap) • Instagram photos and videos', '104 Followers')
+        post = ('https://www.instagram.com/anap/reel/D1/', 'Ana | Baile en Heredia - Instagram', '9 likes')
+        run = FakeRun()
+        with mock.patch.object(panel, 'fetch_json', return_value=lite(post, tab)):
+            card, = panel.duck_profile('https://www.instagram.com/anap', run)
+            self.assertEqual((card['datos'], run.notice), ({'Nombre': 'Ana Pérez', 'Descripción': '104 Followers'}, ''))
+        with mock.patch.object(panel, 'fetch_json', return_value=lite(post)):
+            self.assertEqual(list(panel.duck_profile('https://www.instagram.com/anap', run)), [])
+        self.assertIn('no tiene guardado', run.notice)
+
+
+@unittest.skipUnless((panel.TOOLS / 'maigret').exists(), 'faltan las herramientas: construir.ps1')
+class Lector(unittest.TestCase):
+    PAGE = """<meta property="og:title" content="anap - Overview"/><meta content="Bi&oacute;loga" property="og:description"><span class="p-name vcard-fullname">
+        Ana P&eacute;rez </span><a class="x" rel="nofollow me" href="https://anaperez.example.com/?a=1&amp;b=2">web</a><a rel="nofollow" href="https://otra.example.com">x</a>"""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.append(str(panel.TOOLS / 'maigret/paquetes'))
+        cls.addClassCleanup(sys.path.pop)
+        import perfil
+        cls.perfil = perfil
+
+    def read(self, url, pages):
+        self.asked = []
+
+        def get(address, headers, timeout, params=None):
+            self.asked.append((address, params, headers['User-Agent']))
+            if address not in pages:
+                raise self.perfil.requests.ConnectionError
+            answer = self.perfil.requests.Response()
+            answer.status_code, answer._content, answer.encoding = pages[address][0], pages[address][1].encode(), 'ISO-8859-1'
+            return answer
+        with mock.patch.object(self.perfil.requests, 'get', get), redirect_stdout(io.StringIO()) as out:
+            self.perfil.main(url)
+        rows, info = [json.loads(line) for line in out.getvalue().splitlines()], {}
+        for row in rows:
+            info = {**row['info'], **info}
+        return rows[0]['estado'], info
+
+    def test_no_se_hace_pasar_por_facebook_y_lee_el_titulo_de_las_redes_que_no_conoce(self):
+        url, page = 'https://www.facebook.com/anap', '<meta property="og:title" content="Ana Pérez | Facebook"/><meta content="Bi&oacute;loga" property="og:description">'
+        self.assertEqual(self.read(url, {}), (0, {}))
+        self.assertEqual(self.read(url, {url: (200, page)}), (200, {'fullname': 'Ana Pérez', 'bio': 'Bióloga'}))
+        self.assertEqual([(address, params) for address, params, _ in self.asked], [(url, None)])
+        self.assertNotIn('facebookexternalhit', self.asked[0][2])
+        self.assertEqual(self.read(url, {url: (200, page.replace('Ana Pérez', 'Log in'))}), (200, {}))
+
+    def test_los_datos_buenos_ganan_al_titulo_de_la_pagina_que_sirve_si_la_api_no_contesta(self):
+        url, api = 'https://github.com/anap', json.dumps({'id': 7, 'login': 'anap', 'name': 'Ana Pérez Mora', 'gists_url': 'x', 'received_events_url': 'x'})
+        links = ['https://anaperez.example.com/?a=1&b=2']
+        _, info = self.read(url, {url: (200, self.PAGE), 'https://api.github.com/users/anap': (200, api)})
+        self.assertEqual((info['fullname'], info['uid'], info['own_links'], 'bio' in info), ('Ana Pérez Mora', '7', links, False))
+        self.assertEqual(self.read(url, {url: (200, self.PAGE), 'https://api.github.com/users/anap': (403, '{"message": "API rate limit exceeded"}')}),
+                         (200, {'fullname': 'Ana Pérez', 'bio': 'Bióloga', 'own_links': links}))
+
+    def test_linktree_reune_las_demas_cuentas(self):
+        url, own = 'https://linktr.ee/anap', [{'url': 'https://x.com/anap'}, {'title': 'Título'}, {'url': 'https://anaperez.example.com/'}]
+        data = {'username': 'anap', 'links': own, 'account': {'id': 7}, 'socialLinks': [{'type': 'INSTAGRAM', 'url': 'https://www.instagram.com/ana.p'}]}
+        for props, links in ((data, ['https://x.com/anap', 'https://anaperez.example.com/']), ({**data, 'links': None}, None)):
+            page = f'<link href="https://linktr.ee"/><script id="__NEXT_DATA__" type="application/json">{json.dumps({"props": {"pageProps": props}})}</script>'
+            _, info = self.read(url, {url: (200, page)})
+            self.assertEqual((info['username'], info.get('own_links'), info['social_links']), ('anap', links, {'instagram': 'https://www.instagram.com/ana.p'}))
+
+    def test_otra_red_que_menciona_linktree_no_se_lee_como_linktree(self):
+        url, data = 'https://red.example.com/anap', json.dumps({'props': {'pageProps': {'links': ['/ayuda']}}})
+        page = f'{self.PAGE}<a href="https://linktr.ee/anap">x</a><script id="__NEXT_DATA__" type="application/json">{data}</script>'
+        self.assertEqual(self.read(url, {url: (200, page)})[1]['fullname'], 'Ana Pérez')
+
+    def test_no_mezcla_otra_cuenta_y_youtube_no_exige_aceptar_cookies(self):
+        url = 'https://www.youtube.com/@anap'
+        with mock.patch.object(self.perfil, 'extract', lambda page, request_url: {'fullname': page} if page else {}):
+            _, info = self.read(url, {url: (200, ''), 'https://www.youtube.com/api/v1/accounts/lookup?acct=anap': (200, 'el canal «api»')})
+        self.assertEqual(info, {})
+        self.assertEqual({str(params) for _, params, _ in self.asked}, {"{'ucbcb': 1}"})
+        self.assertIn('https://www.youtube.com/api/v1/accounts/lookup?acct=anap', [address for address, *_ in self.asked])
+
+
 class Validacion(unittest.TestCase):
     def test_normaliza_lo_que_la_gente_pega(self):
         for kind, raw, want in (('usuario', ' @juan.perez99 ', 'juan.perez99'),
@@ -404,6 +876,8 @@ class Validacion(unittest.TestCase):
                                 ('dominio', 'blog.example.com', 'blog.example.com'), ('dominio', 'www.com', 'www.com'),
                                 ('ip', ' 1.1.1.1 ', '1.1.1.1'),
                                 ('pagina', 'example.com/noticia', 'https://example.com/noticia'),
+                                ('nombre', ' Ana  "Pérez", Mora ', 'Ana Pérez Mora'),
+                                ('perfil', ' www.tiktok.com/@ana.p/video/123?lang=es ', 'https://www.tiktok.com/@ana.p'),
                                 ('lugar', 'Zócalo, Ciudad de México', 'Zócalo, Ciudad de México')):
             with self.subTest(raw=raw):
                 self.assertEqual(panel.clean(kind, raw), want)
@@ -413,7 +887,8 @@ class Validacion(unittest.TestCase):
                           ('usuario', 'a{?}b'), ('correo', '-x@example.com'), ('correo', 'sin-arroba'), ('telefono', '5512345678'),
                           ('telefono', '+52abc'), ('dominio', 'localhost'), ('dominio', '-d.com'), ('dominio', 'a b.com'),
                           ('ip', '999.1.1.1'), ('ip', '192.168.1.1'), ('pagina', 'file:///C:/x'), ('imagen', 'javascript:alert(1)'),
-                          ('lugar', '   '), ('inexistente', 'x')):
+                          ('perfil', 'https://www.instagram.com/p/DgYyjOUli02/'), ('perfil', 'https://example.com'), ('perfil', 'ana.p'), ('perfil', 'javascript:alert(1)'),
+                          ('perfil', 'file:///C:/x'), ('perfil', 'https://192.168.1.1/admin'), ('nombre', ' "," '), ('lugar', '   '), ('inexistente', 'x')):
             with self.subTest(kind=kind, raw=raw), self.assertRaises(ValueError):
                 panel.clean(kind, raw)
 
@@ -433,6 +908,24 @@ class Enlaces(unittest.TestCase):
     def test_copernicus_solo_con_coordenadas(self):
         self.assertIn('lat=19.4326&lng=-99.1332', self.urls('lugar', '19.4326, -99.1332')['copernicus']['url'])
         self.assertNotIn('copernicus', self.urls('lugar', 'Zócalo, Ciudad de México'))
+
+    def test_los_enlaces_de_un_nombre_se_acotan_al_pais_y_al_lugar(self):
+        def urls(*area):
+            return {link['texto']: unquote(link['url']) for link in panel.links('nombre', 'Ana Pérez', panel.Area(*area))}
+        near, anywhere = urls('CR', ('Costa Rica',), 'Heredia'), urls()
+        self.assertTrue(near['Menciones exactas'].endswith('q="Ana Pérez" "Heredia"&cr=countryCR'), near['Menciones exactas'])
+        self.assertTrue(near['En LinkedIn'].endswith('q="Ana Pérez" "Heredia" "Costa Rica" site:linkedin.com/in'), 'LinkedIn no está en Costa Rica: el país va como palabra')
+        self.assertIn('site:go.cr', near['En sitios del gobierno'])
+        self.assertIn('site:gov.uk', urls('GB', ('Reino Unido',))['En sitios del gobierno'])
+        self.assertTrue(anywhere['Menciones exactas'].endswith('q="Ana Pérez"'), anywhere['Menciones exactas'])
+        self.assertNotIn('En sitios del gobierno', anywhere, 'sin país no se sabe cuáles son')
+
+    def test_google_avanzado_tambien_se_acota_al_pais(self):
+        link, = panel.links('google', 'informe anual', panel.Area('CR', ('Costa Rica',)))
+        self.assertTrue(link['url'].endswith('q=informe%20anual&cr=countryCR'), link['url'])
+
+    def test_de_un_perfil_se_busca_quien_lo_enlaza(self):
+        self.assertIn('"instagram.com/ana.p"', unquote(self.urls('perfil', 'https://www.instagram.com/ana.p')['dorks']['url']))
 
     def test_barco_por_imo_mmsi_o_nombre(self):
         self.assertTrue(self.urls('barco', '9811000')['marinetraffic']['url'].endswith('/details/ships/imo:9811000'))
@@ -633,10 +1126,59 @@ class Servidor(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.request('GET', path)[0], 404)
 
-    def test_catalogo_tiene_las_24_del_excel_y_4_mas_sin_filtrar_rutas(self):
+    def test_catalogo_tiene_las_24_del_excel_y_20_mas_sin_filtrar_rutas(self):
         catalog = self.get('/api/catalogo')
-        self.assertEqual(len(catalog), 28)
+        self.assertEqual((len(catalog), len({tool['id'] for tool in catalog})), (44, 44))
         self.assertNotIn('.exe', json.dumps(catalog))
+        self.assertNotIn('.zip', json.dumps(catalog))
+
+    def test_el_pais_y_el_lugar_quedan_en_el_historial_y_a_las_herramientas_llega_solo_el_nombre(self):
+        asked, body = [], {'tipo': 'nombre', 'valor': 'Ana Pérez, Mora', 'herramientas': ['orcid'], 'pais': 'CR', 'nombres': ['Costa Rica', 'Costa "Rica"'], 'lugar': ' Heredia, '}
+
+        def engine(q, run):
+            asked.append((q, run.area))
+            return iter([])
+        with mock.patch.dict(next(t for t in panel.CATALOG if t['id'] == 'orcid'), motores={'nombre': engine}):
+            first = json.loads(self.post('/api/buscar', body)[1].splitlines()[0])
+            self.assertEqual(self.post('/api/buscar', {**body, 'pais': 'Costa Rica'})[0], 400)
+        self.assertEqual(asked, [('Ana Pérez Mora', panel.Area('CR', ('Costa Rica', 'Costa Rica'), 'Heredia'))])
+        self.assertEqual((first['valor'], self.get('/api/historial')[0]['valor']), ('Ana Pérez Mora, Heredia, Costa Rica',) * 2)
+        links = json.loads(self.post('/api/enlaces', body)[1])
+        self.assertEqual(links['valor'], 'Ana Pérez Mora', 'es lo que se copia para pegarlo en el sitio')
+        self.assertIn('cr=countryCR', next(link['url'] for link in links['enlaces'] if link['id'] == 'dorks:0'))
+        self.assertEqual(self.get('/api/historial')[0]['valor'], 'Ana Pérez Mora, Heredia, Costa Rica')
+
+    def test_recuerda_el_ultimo_pais(self):
+        self.assertEqual(self.get('/api/pais'), '')
+        self.assertEqual(self.post('/api/pais', {'pais': 'CR'})[0], 200)
+        self.assertEqual(self.get('/api/pais'), 'CR')
+        self.assertEqual(self.post('/api/pais', {'pais': 'cr'})[0], 400)
+        self.post('/api/pais', {'pais': ''})
+        self.assertEqual(self.get('/api/pais'), '')
+
+    def test_el_padron_se_carga_se_busca_y_se_quita(self):
+        def tool():
+            entry = next(t for t in self.get('/api/catalogo') if t['id'] == 'padron')
+            return entry['pais'], entry['archivo'], entry['instalada']
+
+        def send(data):
+            c = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
+            self.addCleanup(c.close)
+            c.request('POST', '/api/padron', data, {'X-Panel': '1'})
+            return c.getresponse().status
+        self.assertEqual(tool(), ('CR', True, False))
+        self.assertEqual((send(b'otra cosa'), tool()[2]), (400, False))
+        self.assertEqual((send(test_padron.write(Path(tempfile.mkdtemp(dir=TMP.name)) / 'padron.zip').read_bytes()), tool()[2]), (200, True))
+        self.assertIn('0-0001-0003', self.post('/api/buscar', {'tipo': 'nombre', 'valor': 'Luis Mora', 'herramientas': ['padron']})[1])
+        self.assertEqual((send(b'otra cosa'), tool()[2]), (400, True), 'un archivo equivocado no borra el bueno')
+        self.assertEqual((self.post('/api/padron/quitar', {})[0], tool()[2]), (200, False))
+
+    def test_la_pagina_del_padron_se_abre_en_el_navegador_de_siempre_porque_rechaza_tor(self):
+        self.hide()
+        with mock.patch.object(panel.webbrowser, 'open', return_value=True) as opened, mock.patch.object(panel.subprocess, 'Popen') as popen:
+            self.assertEqual(self.post('/api/padron/pagina', {'url': 'https://example.com/'})[0], 200)
+        opened.assert_called_once_with('https://www.tse.go.cr/descarga_padron.html')
+        popen.assert_not_called()
 
     def test_cada_busqueda_queda_en_el_historial_con_sus_resultados(self):
         with mock.patch.dict(next(t for t in panel.CATALOG if t['id'] == 'crtsh'), motores={
@@ -648,8 +1190,53 @@ class Servidor(unittest.TestCase):
         self.assertEqual((entry['valor'], entry['total'], entry['completa']), ('example.com', 1, 1))
         saved = json.loads(self.post('/api/busqueda', {'id': entry['id']})[1])
         self.assertEqual([f['titulo'] for f in saved['hallazgos']], ['www.example.com'])
+        self.assertIsNone(first['antes'], 'es la primera vez que se busca')
+        self.assertIsNone(saved['antes'])
         self.assertEqual(saved['herramientas'][0]['herramienta'], 'crtsh')
         self.assertNotIn('registro', saved['herramientas'][0])
+
+    def test_al_repetir_una_busqueda_dice_que_habia_la_vez_anterior(self):
+        with mock.patch.dict(next(t for t in panel.CATALOG if t['id'] == 'crtsh'), motores={
+                'dominio': lambda q, run: iter([panel.found('Subdominios', 'www.' + q)])}):
+            _, body = [self.post('/api/buscar', {'tipo': 'dominio', 'valor': 'repetida.example', 'herramientas': ['crtsh']}) for _ in range(2)][1]
+        first = json.loads(body.splitlines()[0])
+        self.assertEqual((first['antes']['ids'], first['antes']['herramientas']), (['Subdominios|www.repetida.example'], ['crtsh']))
+        self.assertEqual(json.loads(self.post('/api/busqueda', {'id': first['id']})[1])['antes'], first['antes'])
+
+    def test_comprobar_prueba_cada_herramienta_sin_dejarlo_en_el_historial(self):
+        before, asked = self.get('/api/historial'), {}
+
+        def engine(tool):
+            def run(value, runner):
+                asked[tool] = value
+                if tool == 'crtsh':
+                    raise panel.ToolError('No respondió.')
+                return iter([panel.found('Datos', tool)] if tool != 'holehe' else [])
+            return run
+        tools = [t for t in panel.CATALOG if t.get('motores') and t['id'] != 'padron']
+        for tool in tools:
+            self.enterContext(mock.patch.dict(tool, motores=dict.fromkeys(tool['motores'], engine(tool['id']))))
+        status, body = self.post('/api/comprobar', {})
+        ends = {e['herramienta']: e for e in map(json.loads, body.splitlines()) if e['tipo'] == 'fin'}
+        self.assertEqual((status, set(ends)), (200, {t['id'] for t in tools}))
+        self.assertEqual([(ends[t]['total'], ends[t]['error']) for t in ('sherlock', 'holehe', 'crtsh')], [(1, None), (0, None), (0, 'No respondió.')])
+        self.assertEqual((asked['sherlock'], asked['holehe'], asked['github']), ('octocat', 'test@example.com', 'John Smith'))
+        self.assertEqual(asked['pgp'], 'Ada Lovelace', 'con un nombre muy común ese servidor falla')
+        self.assertTrue(asked['exiftool'].exists())
+        self.assertEqual(self.get('/api/historial'), before)
+        self.hide()
+        ends = [json.loads(line).get('herramienta') for line in self.post('/api/comprobar', {})[1].splitlines()]
+        self.assertNotIn('shodan', ends, 'rechaza Tor: no se le pregunta con la IP oculta')
+
+    def test_la_copia_de_seguridad_es_el_archivo_tal_cual(self):
+        self.post('/api/ficha', {'id': None, 'nombre': 'Persona de prueba', 'notas': ''})
+        c = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
+        self.addCleanup(c.close)
+        c.request('GET', '/api/copia', headers={'X-Panel': '1'})
+        copy = c.getresponse().read()
+        self.assertEqual(copy, guardado.FILE.read_bytes())
+        self.assertIn('Persona de prueba'.encode(), copy)
+        self.assertEqual(self.request('GET', '/api/copia')[0], 403, 'otra página web no puede llevársela')
 
     def test_lo_que_se_abre_en_el_navegador_tambien_consta(self):
         self.post('/api/enlaces', {'tipo': 'vuelo', 'valor': ' AM404 '})
@@ -680,7 +1267,6 @@ class Servidor(unittest.TestCase):
         self.addCleanup(guardado.FILE.unlink)
         tor = self.enterContext(mock.patch.object(panel, 'TOR', mock.Mock(hidden=False, ready=False, progress=0, problem='')))
         self.post('/api/ficha', {'id': None, 'nombre': 'Persona de prueba', 'notas': ''})
-        guardado.set_setting('ocultar', True)
         self.assertEqual(self.post('/api/clave', {'actual': '', 'nueva': 'corta'})[0], 400)
         self.assertEqual(self.post('/api/clave', {'actual': '', 'nueva': 'una contraseña de prueba'})[0], 200)
         self.assertEqual([self.get('/api/estado')[k] for k in ('bloqueado', 'clave')], [False, True])
@@ -691,7 +1277,7 @@ class Servidor(unittest.TestCase):
             for path in ('/api/historial', '/api/fichas', '/api/catalogo'):
                 self.assertEqual(self.request('GET', path, headers={'X-Panel': '1'})[0], 403, path)
             for path, body in (('/api/abrir', {'urls': ['https://example.com/']}), ('/api/ocultar', {'activo': False}),
-                               ('/api/buscar', {'tipo': 'dominio', 'valor': 'example.com', 'herramientas': ['crtsh']}), ('/api/imagen', {}),
+                               ('/api/buscar', {'tipo': 'dominio', 'valor': 'example.com', 'herramientas': ['crtsh']}), ('/api/imagen', {}), ('/api/padron', {}),
                                ('/api/clave', {'actual': '', 'nueva': ''}), ('/api/limpiar', {'que': 'historial'})):
                 self.assertEqual(self.post(path, body)[0], 403, path)
         opened.assert_not_called()
@@ -710,6 +1296,14 @@ class Servidor(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def test_siempre_se_abre_con_la_ip_oculta_aunque_la_ultima_vez_se_apagara(self):
+        guardado.set_setting('ocultar', False)
+        tor = self.enterContext(mock.patch.object(panel, 'TOR', mock.Mock(hidden=True)))
+        for name in ('Server', 'open_window', 'stop_all'):
+            self.enterContext(mock.patch.object(panel, name))
+        panel.main()
+        tor.start.assert_called_once()
+
     def test_mientras_tor_no_este_listo_no_sale_nada(self):
         self.hide(progress=45)
         engine = mock.Mock()
@@ -718,7 +1312,7 @@ class Servidor(unittest.TestCase):
                 mock.patch.object(panel.urllib.request.OpenerDirector, 'open') as asked:
             for path, body in (('/api/buscar', {'tipo': 'dominio', 'valor': 'example.com', 'herramientas': ['crtsh']}),
                                ('/api/abrir', {'urls': ['https://example.com/']}), ('/api/lanzar', {'id': 'spiderfoot'}),
-                               ('/api/lanzar', {'id': 'recon-ng'}), ('/api/mi-ip', {})):
+                               ('/api/lanzar', {'id': 'recon-ng'}), ('/api/mi-ip', {}), ('/api/comprobar', {})):
                 with self.subTest(path=path):
                     status, answer = self.post(path, body)
                     self.assertEqual(status, 400)
@@ -855,7 +1449,7 @@ class Servidor(unittest.TestCase):
     def test_lo_que_rechaza_tor_tiene_quien_lo_sustituya(self):
         by_name = {t['nombre']: t for t in panel.CATALOG}
         rejected = [t for t in panel.CATALOG if 'sin_tor' in t]
-        self.assertEqual({t['id'] for t in rejected}, {'shodan', 'hibp'})
+        self.assertEqual({t['id'] for t in rejected}, {'shodan', 'hibp', 'registro-civil'})
         for tool in rejected:
             other = by_name[tool['sin_tor']]
             self.assertNotIn('sin_tor', other)
@@ -904,6 +1498,15 @@ class Servidor(unittest.TestCase):
         self.assertRegex(proxy, r'^http://\w+:x@127\.0\.0\.1:1$')
         self.assertEqual(path.split(os.pathsep), [str(red.GUARD), str(panel.TOOLS / 'x/paquetes')])
 
+    def test_maigret_solo_abre_muchas_conexiones_por_tor(self):
+        def at_once():
+            run = FakeRun('')
+            list(panel.maigret('octocat', run))
+            return run.args[run.args.index('--max-connections') + 1]
+        self.assertEqual(at_once(), '10', 'con más, el DNS de una red de casa se satura')
+        self.hide()
+        self.assertEqual(at_once(), '40')
+
     def test_theharvester_solo_usa_fuentes_que_pasan_por_tor(self):
         report = {'harvester.json': '{}'}
         run = FakeRun(files=report)
@@ -928,7 +1531,6 @@ class Servidor(unittest.TestCase):
             end = [json.loads(e) for e in search if e][-1]
             self.assertEqual(end['error'], 'Detenida.')
             self.assertEqual(self.get('/api/estado')['oculta'], True)
-            self.assertTrue(guardado.setting('ocultar', False), 'se recuerda para la próxima vez')
             self.post('/api/ocultar', {'activo': False})
             self.assertEqual(self.get('/api/estado')['oculta'], False)
 

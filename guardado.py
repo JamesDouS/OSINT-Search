@@ -108,6 +108,11 @@ def protect(old, new):
         key = k
 
 
+def copy():
+    with database():
+        return FILE.read_bytes()
+
+
 def now():
     return datetime.now().isoformat(timespec='seconds')
 
@@ -143,7 +148,15 @@ def search(number):
     if not row:
         raise ValueError('Esa búsqueda ya no está en el historial.')
     return {**dict(row), 'herramientas': json.loads(row['herramientas'] or '[]'),
-            'hallazgos': json.loads(zlib.decompress(row['hallazgos'])) if row['hallazgos'] else []}
+            'hallazgos': json.loads(zlib.decompress(row['hallazgos'])) if row['hallazgos'] else [], 'antes': previous(number)}
+
+
+def previous(number):
+    with database() as db:
+        row = db.execute('SELECT antes.* FROM busquedas esta JOIN busquedas antes USING (tipo, valor) WHERE esta.id = ? AND antes.id < esta.id '
+                         "AND antes.completa AND antes.hallazgos IS NOT NULL AND tipo != 'archivo' ORDER BY antes.id DESC LIMIT 1", (number,)).fetchone()
+    return row and {'fecha': row['fecha'], 'herramientas': [e['herramienta'] for e in json.loads(row['herramientas']) if not e['error']],
+                    'ids': [f['id'] for f in json.loads(zlib.decompress(row['hallazgos']))]}
 
 
 def keep(number, on):

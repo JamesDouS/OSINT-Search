@@ -134,7 +134,8 @@ function keepButton(attempt) {
 
 function historyPage() {
   const { node: message, attempt } = messages();
-  const only = el('input', { type: 'checkbox', onchange: () => draw() }), list = el('ul', { className: 'tools entries' }), empty = el('p', { className: 'hint' });
+  const filter = el('input', { type: 'search', placeholder: 'Filtrar el historial', ariaLabel: 'Filtrar el historial', autocomplete: 'off', oninput: draw });
+  const only = el('input', { type: 'checkbox', onchange: draw }), list = el('ul', { className: 'tools entries' }), empty = el('p', { className: 'hint' });
   let entries = [];
 
   function row(entry) {
@@ -155,17 +156,18 @@ function historyPage() {
       }) })));
   }
   function draw() {
-    const shown = entries.filter(e => e.guardada || !only.checked);
+    const wanted = plain(filter.value.trim());
+    const shown = entries.filter(e => (e.guardada || !only.checked) && plain(`${e.valor} ${(TYPES[e.tipo] ?? TYPES.imagen).name}`).includes(wanted));
     list.replaceChildren(...shown.map(row));
     list.hidden = !shown.length;
-    empty.textContent = shown.length ? '' : only.checked ? 'No hay búsquedas guardadas.' : 'No hay búsquedas todavía.';
+    empty.textContent = shown.length ? '' : wanted ? 'Nada coincide con el filtro.' : only.checked ? 'No hay búsquedas guardadas.' : 'No hay búsquedas todavía.';
   }
   async function refresh() {
     entries = await get('historial');
     draw();
   }
   return Object.assign(page('historial', message,
-    el('div', { className: 'bar' }, el('label', { className: 'check' }, only, 'Solo las guardadas'),
+    el('div', { className: 'bar' }, filter, el('label', { className: 'check' }, only, 'Solo las guardadas'),
       el('button', { type: 'button', textContent: 'Borrar historial', onclick: attempt(async () => await wipeHistory() && refresh()) })),
     list, empty), { refresh: attempt(refresh) });
 }
@@ -212,10 +214,10 @@ function personButton(fact, text = '＋ Ficha') {
 
 function factRow(fact, attempt, changed) {
   const state = el('select', { ariaLabel: 'Estado', onchange: attempt(save) }, ...options(STATES, fact.estado));
-  const note = el('input', { value: fact.nota, placeholder: 'Nota: por qué sí o por qué no', ariaLabel: 'Nota', autocomplete: 'off', onchange: attempt(save) });
+  const note = el('textarea', { value: fact.nota, rows: 1, placeholder: 'Nota: por qué sí o por qué no', ariaLabel: 'Nota', onchange: attempt(save) });
   const root = el('li', {},
     el('div', { className: 'what' }, fact.url ? link(fact.url, fact.valor) : el('b', { textContent: fact.valor }), fact.url && short(fact.url) !== fact.valor && el('small', { textContent: short(fact.url) })),
-    el('div', { className: 'links' }, state, el('button', { type: 'button', textContent: 'Quitar', onclick: attempt(async () => {
+    el('div', { className: 'links' }, follow(fact.tipo, fact.valor, { url: fact.url }), state, el('button', { type: 'button', textContent: 'Quitar', onclick: attempt(async () => {
       await api('dato/borrar', { id: fact.id });
       await changed(true);
     }) })),
@@ -224,6 +226,7 @@ function factRow(fact, attempt, changed) {
   async function save() {
     await api('dato/estado', { id: fact.id, estado: state.value, nota: note.value });
     root.dataset.state = fact.estado = state.value;
+    fact.nota = note.value;
     changed(false);
   }
   return root;
@@ -240,7 +243,8 @@ function peoplePage() {
     const title = el('b', { textContent: person.nombre });
     async function save() {
       await api('ficha', { id: person.id, nombre: name.value, notas: notes.value });
-      title.textContent = name.value;
+      title.textContent = person.nombre = name.value;
+      person.notas = notes.value;
     }
     async function changed(redraw) {
       if (redraw) return refresh();
@@ -251,7 +255,8 @@ function peoplePage() {
     const value = el('input', { placeholder: 'Dato', ariaLabel: 'Dato', autocomplete: 'off' }), url = el('input', { placeholder: 'Enlace (opcional)', ariaLabel: 'Enlace', autocomplete: 'off' });
     const root = el('details', { className: 'group person', open: open.has(person.id), ontoggle: () => open[root.open ? 'add' : 'delete'](person.id) },
       el('summary', {}, title, ' ', summary),
-      el('div', { className: 'bar' }, name, el('button', { type: 'button', textContent: 'Borrar ficha', onclick: attempt(async () => {
+      el('div', { className: 'bar' }, name, el('button', { type: 'button', textContent: 'Imprimir o PDF', onclick: () => printed(root, `Ficha - ${person.nombre}`) }),
+        el('button', { type: 'button', textContent: 'Mapa para IdeTREE', onclick: () => download(`${person.nombre}.ideatree`, mindMap(person)) }), el('button', { type: 'button', textContent: 'Borrar ficha', onclick: attempt(async () => {
         if (!confirm(`¿Borrar la ficha «${person.nombre}» y sus ${count(person.datos.length, 'dato', 'datos')}? No se puede deshacer.`)) return;
         await api('ficha/borrar', { id: person.id });
         await refresh();
@@ -301,7 +306,7 @@ function privacyPage() {
       el('section', {}, el('h2', { textContent: 'Con «Ocultar mi IP»' }), points(
         'Los sitios ven la dirección de un voluntario de la red Tor. Cada herramienta sale por un camino distinto, para que las búsquedas no se puedan relacionar.',
         'Si Tor falla o aún no conecta, no se busca nada.',
-        'Los enlaces se abren en una ventana privada de Chrome, también por Tor.')),
+        'Los enlaces se abren en una ventana privada de Chrome, también por Tor. Solo la descarga del padrón de Costa Rica va sin Tor, porque el TSE lo rechaza.')),
       el('section', {}, el('h2', { textContent: 'Lo que no puede ocultar' }), points(
         'Al iniciar sesión en un sitio, ese sitio sabe de quién es la cuenta. LinkedIn, por ejemplo, puede avisar de quién vio un perfil.',
         'El proveedor de internet ve que se usa Tor, pero no qué se busca.',
@@ -309,7 +314,9 @@ function privacyPage() {
         'Algunos sitios rechazan Tor: llegan menos resultados y tardan más.')),
       el('section', {}, el('h2', { textContent: 'Con una VPN' }), points(
         'Con la VPN encendida y «Ocultar mi IP» apagado, los sitios ven la IP de la VPN y suelen contestar más. El botón de arriba confirma cuál ven.'))),
-    el('section', {}, el('h2', { textContent: 'Limpieza' }), el('ul', { className: 'tools' },
+    el('section', {}, el('h2', { textContent: 'Copia y limpieza' }), el('ul', { className: 'tools' },
+      action('Copia de seguridad', 'El historial y las fichas en un archivo; con contraseña, va cifrado. Para recuperarlo, con OSINT Search cerrado, se pone en la carpeta «mis-datos» con el nombre «panel.db».', async () =>
+        download(`OSINT Search - copia ${new Date().toLocaleDateString('sv')}.db`, await (await request('copia')).blob())),
       action('Vaciar caché', 'Listas y archivos temporales de las herramientas. No toca el historial ni las fichas.', async () => {
         freed.textContent = '';
         freed.textContent = `Se liberaron ${(await api('limpiar', { que: 'cache' }) / 1e6).toLocaleString('es', { maximumFractionDigits: 1 })} MB.`;

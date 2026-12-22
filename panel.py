@@ -1,4 +1,7 @@
 import ctypes
+import gzip
+import hashlib
+import html
 import http.client
 import ipaddress
 import json
@@ -13,18 +16,24 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import webbrowser
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from functools import lru_cache, wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Queue
+from typing import NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import guardado
+import padron
 import red
 
 ROOT = Path(__file__).resolve().parent
@@ -42,10 +51,15 @@ ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]|\x1b\].*?(?:\x07|\x1b\\)')
 PROGRESS = re.compile(r'\d+%\|')
 COORDS = re.compile(r'([+-]?\d{1,2}(?:\.\d+)?)\s*,\s*([+-]?\d{1,3}(?:\.\d+)?)')
 PY311, PY314, RECON = TOOLS / 'python311/python.exe', TOOLS / 'python314/python.exe', TOOLS / 'recon-ng/src'
+HOLEHE = ('amazon anydo archive armurerieauxerre axonaut blip bodybuilding caringbridge codepen coroflot devrant diigo docker dominosfr '
+          'envato fanpop flickr gravatar hubspot insightly laposte lastpass mybb naturabuy office365 parler plurk protonmail quora replit '
+          'spotify sporcle taringa teamtreehouse tellonym twitter wattpad wordpress xnxx xvideos zoho').split()
 PROGRAMS = {
     'sherlock': [PY311, '-m', 'sherlock_project'],
     'maigret': [PY311, '-m', 'maigret'],
-    'holehe': [PY311, '-c', 'from holehe.core import main; main()'],
+    'socid': [PY311, ROOT / 'perfil.py'],
+    'holehe': [PY311, '-c', 'from holehe import core; every = core.get_functions; '
+               f'core.get_functions = lambda *args: [f for f in every(*args) if f.__name__ in {HOLEHE}]; core.main()'],
     'user-scanner': [PY311, ROOT / 'cuentas.py'],
     'theharvester': [PY314, '-c', 'from theHarvester.theHarvester import main; main()'],
     'spiderfoot': [PY311, TOOLS / 'spiderfoot/src/sf.py'],
@@ -66,14 +80,45 @@ class ToolError(Exception):
 
 HINTS = {
     'usuario': 'El usuario va sin espacios, por ejemplo juan.perez99.',
+    'perfil': 'Falta el enlace del perfil, por ejemplo https://www.instagram.com/juan.perez99. El de una publicación no sirve.',
     'correo': 'El correo va completo, por ejemplo nombre@ejemplo.com.',
     'telefono': 'El número va con su código de país, por ejemplo +52 55 1234 5678.',
     'dominio': 'El dominio va solo, por ejemplo ejemplo.com.',
     'ip': 'Tiene que ser una IP pública, por ejemplo 1.1.1.1. Las de una red local (192.168…) no se ven desde internet.',
     'pagina': 'Falta la dirección de la página, por ejemplo ejemplo.com/noticia.',
     'imagen': 'Falta la dirección web de la imagen, que empieza por https://.',
-    **dict.fromkeys(('lugar', 'vuelo', 'barco', 'google', 'archivo'), 'Falta escribir qué buscar.'),
+    **dict.fromkeys(('nombre', 'lugar', 'vuelo', 'barco', 'google', 'archivo'), 'Falta escribir qué buscar.'),
 }
+
+
+MOVED = ((r'(?:.+\.)?(?:facebook|fb)\.com', 'www.facebook.com'), (r'(?:.+\.)?(?:twitter|x)\.com', 'x.com'),
+         (r'(?:.+\.)?instagram\.com', 'www.instagram.com'), (r'(?:.+\.)?threads\.(?:net|com)', 'www.threads.com'))
+OWN_ADDRESS = re.compile(r'(?!www\.|m\.)([\w-]+)\.(?:tumblr|substack|medium|blogspot|wordpress|bandcamp|deviantart)\.com')
+BEFORE_USER = set('in user users u add people photos profile profiles id c s company author channel'.split())
+NOT_A_USER = set('p reel reels tv explore stories popular groups public events watch pages photo photo.php permalink.php story.php media marketplace '
+                 'hashtag share sharer sharer.php tag tags discover i home search intent status video videos login help playlist results shorts live '
+                 'about legal privacy directory topics music'.split())
+
+
+def account(url):
+    parts = urlsplit(url)
+    host, steps = parts.hostname or '', [step for step in parts.path.split('/') if step]
+    if parts.scheme not in ('http', 'https') or not re.fullmatch(r'(?:[\w-]+\.)+[a-z][\w-]*', host) or re.search(r'\s', url):
+        return '', ''
+    if m := OWN_ADDRESS.fullmatch(host):
+        return m[1], f'https://{host}'
+    host = next((new for old, new in MOVED if re.fullmatch(old, host)), host)
+    if host == 'www.facebook.com' and (m := re.match(r'/profile\.php\?(?:.*&)?id=(\d+)|/(?:p|people)/[^?]*?(\d{6,})', f'{parts.path}?{parts.query}')):
+        return '', f'https://{host}/profile.php?id={m[1] or m[2]}'
+    if not steps or steps[0].lower() in NOT_A_USER:
+        return '', ''
+    steps = steps[:2 if steps[0].lower() in BEFORE_USER else 1]
+    user = unquote(steps[-1]).lstrip('@').partition('@')[0]
+    return '' if steps[0] == 'channel' or user.isdigit() else user, f'https://{host}/{quote("/".join(steps), safe="/%@+~:=,")}'
+
+
+def tidy(text):
+    return ' '.join(re.sub(r'[",]', ' ', str(text)).split())
 
 
 def clean(kind, value):
@@ -100,7 +145,11 @@ def clean(kind, value):
                 v = 'https://' + v
             parts = urlsplit(v)
             ok = parts.scheme in ('http', 'https') and '.' in (parts.hostname or '') and not re.search(r'\s', v)
+        elif kind == 'perfil':
+            v = account(v if '://' in v else 'https://' + v)[1]
+            ok = bool(v)
         else:
+            v = tidy(v) if kind == 'nombre' else v
             ok = 0 < len(v) <= 300
     except ValueError:
         ok = False
@@ -115,7 +164,7 @@ def require_tor():
 
 
 def environment(tool, who):
-    packages = str(TOOLS / tool / 'paquetes')
+    packages = str(TOOLS / {'socid': 'maigret'}.get(tool, tool) / 'paquetes')
     if not TOR.hidden or tool == 'exiftool':
         return {**ENV, 'PYTHONPATH': packages}
     require_tor()
@@ -146,17 +195,11 @@ def set_hidden(on):
         else:
             TOR.stop()
         stop_all()
-    guardado.set_setting('ocultar', bool(on))
-
-
-def resume():
-    if guardado.setting('ocultar', True):
-        TOR.start()
 
 
 def enter(password):
     guardado.unlock(password)
-    resume()
+    TOR.start()
 
 
 def state():
@@ -198,9 +241,13 @@ def purge():
     (HOME / '.maigret/activation.json').unlink(missing_ok=True)
 
 
-def clear_cache():
+def require_idle():
     if any(not s.stopped for s in SEARCHES):
         raise ValueError('Hay una búsqueda en curso. Hay que esperar a que termine o detenerla.')
+
+
+def clear_cache():
+    require_idle()
 
     def size():
         return sum(f.stat().st_size for f in HOME.rglob('*') if f.is_file())
@@ -210,21 +257,73 @@ def clear_cache():
     return max(0, before - size())
 
 
-def found(group, title, url=None, key=None, false=False, **data):
+class Area(NamedTuple):
+    country: str = ''
+    names: tuple = ()
+    place: str = ''
+
+    @property
+    def words(self):
+        return self.names or tuple(filter(None, (self.place,)))
+
+    def label(self, name):
+        return ', '.join(filter(None, (name, self.place, *self.names[:1])))
+
+
+def where(data):
+    code = data.get('pais') or ''
+    if code and not re.fullmatch('[A-Z]{2}', code):
+        raise ValueError('País desconocido.')
+    return Area(code, tuple(tidy(name)[:80] for name in data.get('nombres') or ()), tidy(data.get('lugar') or '')[:80])
+
+
+NATIONAL = set('cn cz de fr gr hu il it jp kr nl pl ru se tr ua vn'.split())
+
+
+@lru_cache(None)
+def national_sites():
+    try:
+        sites = json.loads((TOOLS / 'maigret/paquetes/maigret/resources/data.json').read_text('utf-8'))['sites']
+    except OSError:
+        return {}
+    known = {}
+    for site in sites.values():
+        host = (urlsplit(site.get('urlMain') or '').hostname or '').removeprefix('www.')
+        codes = [tag.upper() for tag in site.get('tags', []) if tag in NATIONAL or len(tag) == 2 and tag not in ('in', 'us') and host.endswith('.' + tag)]
+        if codes:
+            known[host] = codes
+    return known
+
+
+def countries(url):
+    host = urlsplit(url or '').hostname or ''
+    while '.' in host:
+        if host in national_sites():
+            return national_sites()[host]
+        host = host.partition('.')[2]
+    return []
+
+
+def found(group, title, url=None, key=None, false=False, countries=(), **data):
     return {'grupo': group, 'titulo': title, 'url': url, 'clave': key or title.lower(), 'falso': false,
-            'datos': {k: str(v) for k, v in data.items() if v}}
+            'paises': [code for code in countries if code], 'datos': {k: str(v) for k, v in data.items() if v}}
 
 
-def profile(site, url, user, who=None):
+def profile(site, url, user, who=None, **data):
     host = urlsplit(url).hostname or url
     key = re.sub(rf'^(www|m|{re.escape(user.lower())}|{DECOY})\.', '', host)
-    return found('Perfiles', site, url, key=key, false=who == DECOY)
+    return found('Perfiles', site, url, key=key, false=who == DECOY, **data)
+
+
+def mails(text):
+    every = re.findall(r'(?<![\w.@+-])[\w.+-]+@(?:[\w-]+\.)+[a-z]{2,}', text.lower())
+    return [mail for mail in dict.fromkeys(every) if not re.search(r'no-?reply|\.(?:local|localdomain|lan|internal|invalid|png|jpg)$', mail)]
 
 
 class Search:
-    def __init__(self, engines, value):
+    def __init__(self, engines, value, area=Area()):
         self.events, self.items, self.procs = Queue(), {}, set()
-        self.found, self.ends = {}, []
+        self.area, self.found, self.ends = area, {}, []
         self.lock, self.stopped, self.pending = threading.Lock(), False, len(engines)
         SEARCHES.add(self)
         for tool, engine in engines.items():
@@ -249,11 +348,14 @@ class Search:
             try:
                 for f in engine(value, run):
                     total += self._add(tool, f)
+                    for mail in () if f['falso'] else mails(' '.join(f['datos'].values())):
+                        if mail != str(value).lower():
+                            total += self._add(tool, found('Correos', mail, f['url'], **{'Publicado en': f['titulo']}))
             except ToolError as e:
                 error = str(e)
             except Exception as e:
                 error = f'Respuesta inesperada ({type(e).__name__}: {e})'
-        end = {'tipo': 'fin', 'herramienta': tool, 'total': total, 'error': error, 'sin_respuesta': run.missed,
+        end = {'tipo': 'fin', 'herramienta': tool, 'total': total, 'error': error, 'sin_respuesta': run.missed, 'aviso': run.notice,
                'segundos': round(time.monotonic() - start)}
         self.events.put(json.dumps({**end, 'registro': '\n'.join(log)}))
         with self.lock:
@@ -265,7 +367,7 @@ class Search:
     def _add(self, tool, f):
         with self.lock:
             key = f'{f["grupo"]}|{f["clave"]}'
-            item = self.items.setdefault(key, {'titulo': f['titulo'], 'urls': [], 'datos': {}, 'por': [], 'falsos': []})
+            item = self.items.setdefault(key, {'titulo': f['titulo'], 'urls': [], 'datos': {}, 'por': [], 'falsos': [], 'paises': set()})
             who = item['falsos' if f['falso'] else 'por']
             new = tool not in who
             if new:
@@ -274,18 +376,20 @@ class Search:
                 if f['url'] and f['url'] not in item['urls']:
                     item['urls'].append(f['url'])
                 item['datos'] = {**f['datos'], **item['datos']}
+                item['paises'].update(f['paises'], countries(f['url']))
             if item['por']:
                 sure = [t for t in item['por'] if t not in item['falsos']]
                 self.found[key] = {'tipo': 'hallazgo', 'id': key, 'grupo': f['grupo'], 'titulo': item['titulo'],
-                                   'urls': item['urls'], 'datos': item['datos'], 'por': sure or item['por'], 'dudoso': not sure}
+                                   'urls': item['urls'], 'datos': item['datos'], 'por': sure or item['por'], 'dudoso': not sure,
+                                   'paises': sorted(item['paises'])}
                 self.events.put(json.dumps(self.found[key]))
             return new and not f['falso']
 
 
 class Runner:
     def __init__(self, search, tmp, log):
-        self.search, self.tmp, self.log = search, tmp, log
-        self.missed = 0
+        self.search, self.area, self.tmp, self.log = search, search.area, tmp, log
+        self.missed, self.notice = 0, ''
 
     def __call__(self, tool, *args, env=None):
         if not PROGRAMS[tool][0].exists():
@@ -329,16 +433,21 @@ def kill(p):
         subprocess.run(['taskkill', '/T', '/F', '/PID', str(p.pid)], capture_output=True, creationflags=NO_WINDOW)
 
 
-def fetch_json(url, tries=1, absent=None):
+def text(answer):
+    return answer.read().decode('utf-8', 'replace')
+
+
+def fetch_json(url, tries=1, absent=None, read=json.load, body=None, accept='application/json'):
     require_tor()
     hidden = TOR.hidden
     for left in reversed(range(tries)):
         if TOR.hidden != hidden:
             raise ToolError('Detenida.')
-        request = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (compatible)'})
+        request = urllib.request.Request(url, body, {'User-Agent': 'Mozilla/5.0 (compatible)', 'Accept': accept,
+                                                     **({'Content-Type': 'application/json'} if body else {})})
         try:
             with opener(hidden).open(request, timeout=60) as r:
-                return json.load(r)
+                return read(gzip.open(r) if r.headers.get('Content-Encoding') == 'gzip' else r)
         except urllib.error.HTTPError as e:
             if e.code == absent:
                 return None
@@ -347,7 +456,7 @@ def fetch_json(url, tries=1, absent=None):
                        else f'El sitio respondió con un error ({e.code}).')
             if refused:
                 break
-        except (OSError, ValueError, http.client.HTTPException):
+        except (OSError, EOFError, ValueError, http.client.HTTPException):
             problem = 'El sitio no respondió.'
         if left:
             time.sleep(4)
@@ -362,7 +471,14 @@ PROFILE_LABELS = {
     'photos_count': 'Fotos', 'public_repos_count': 'Repositorios', 'is_verified': 'Verificada', 'is_private': 'Privada',
     'is_active': 'Activa', 'company': 'Empresa', 'image': 'Foto', 'link': 'Enlace', 'uid': 'ID', 'id': 'ID',
     'nickname': 'Apodo', 'status': 'Estado', 'role': 'Rol', 'reputation': 'Reputación', 'tagline': 'Lema', 'links': 'Enlaces',
+    'website': 'Página web', 'blog_url': 'Página web', 'external_url': 'Página web', 'email': 'Correo', 'business_email': 'Correo de trabajo',
+    'city': 'Ciudad', 'state': 'Provincia o estado', 'occupation': 'Ocupación', 'organization': 'Organización', 'school': 'Estudios',
+    'language': 'Idioma', 'birthday': 'Cumpleaños', 'interests': 'Intereses', 'keywords': 'Palabras clave', 'description': 'Descripción',
+    'heart_count': 'Me gusta', 'video_count': 'Videos', 'board_count': 'Tableros', 'reviews_count': 'Reseñas',
+    'name': 'Nombre', 'emails': 'Correos', 'languages': 'Idiomas', 'is_business': 'Cuenta de empresa', 'is_looking_for_job': 'Busca trabajo',
 }
+NOISE = set('username image_bg image_cdn sec_uid mastodon_id channel_url digg_count public_gists_count tier '
+            'is_family_safe is_indexed is_partner is_website_verified is_email_verified'.split())
 
 
 def moment(text):
@@ -370,7 +486,7 @@ def moment(text):
         when = datetime.fromtimestamp(int(text[:10]), timezone.utc)
     else:
         try:
-            when = datetime.fromisoformat(text)
+            when = parsedate_to_datetime(text) if ',' in text else datetime.fromisoformat(text)
         except ValueError:
             return text
         if ':' not in text:
@@ -378,17 +494,19 @@ def moment(text):
     return when.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M UTC') if when.tzinfo else when.strftime('%Y-%m-%d %H:%M')
 
 
+def fact(name, value):
+    if name in NOISE or name[0] == '_' or value == 'False' and name not in PROFILE_LABELS:
+        return {}
+    label = PROFILE_LABELS.get(name) or re.sub(r'(.+) username', r'Usuario en \1', re.sub(r'(.+?)(?: channel)? u?id', r'ID de \1', name.replace('_', ' ')))
+    value = moment(value) if name.endswith('_at') else value.partition(' ')[0] if name.endswith('_count') else value
+    return {label: {'True': 'Sí', 'False': 'No'}.get(value, value)}
+
+
 def _profiles(run, user, *command):
     who, hit, sites = user, None, 0
     for line in run(*command):
         if hit and (m := re.match(r'\s*[├└]─(\w+): (.+)', line)):
-            name, value = m.groups()
-            label = PROFILE_LABELS.get(name) or re.sub(r'(.+) username', r'Usuario en \1', name.replace('_', ' '))
-            if name.endswith('_at'):
-                value = moment(value)
-            noise = name in ('username', 'image_bg', 'image_cdn') or (value == 'False' and name not in PROFILE_LABELS)
-            if not noise:
-                hit['datos'][label] = {'True': 'Sí', 'False': 'No'}.get(value, value)
+            hit['datos'].update(fact(*m.groups()))
             continue
         if hit:
             yield hit
@@ -409,51 +527,344 @@ def _profiles(run, user, *command):
         yield hit
 
 
+def _checked(run, q, tool, *options):
+    sites = []
+    for hit in _profiles(run, q, tool, q, *options):
+        sites += ['--site', hit['titulo']]
+        yield hit
+    if sites:
+        yield from _profiles(run, q, tool, DECOY, *options, *sites)
+
+
 def sherlock(q, run):
-    return _profiles(run, q, 'sherlock', q, DECOY, '--print-all', '--no-color', '--timeout', '15')
+    return _checked(run, q, 'sherlock', '--print-all', '--no-color', '--timeout', '8')
 
 
 def maigret(q, run):
-    return _profiles(run, q, 'maigret', q, DECOY, '--no-recursion', '--no-progressbar', '--no-color',
-                     '--timeout', '15', '--max-connections', '10', '--dns-resolver', 'threaded')
-
-
-def _recon(run, module, source, table):
-    workspace, last, turn, failed = HOME / '.recon-ng/workspaces' / f'panel_{run.tmp.name}', 0, 0, False
-    try:
-        for line in run('recon-ng', RECON / 'recon-cli', '--stealth', '-w', workspace.name, '-m', module, '-o', f'SOURCE={source}', '-x'):
-            turn += 'Looking Up Data For' in line
-            run.missed += line.startswith('[!]') and turn == 1
-            failed = failed or bool(re.match(r'\[!\] (?!Expecting value|Something broken)', line))
-            if line.startswith('[*] ------'):
-                rows = _new_rows(workspace, table, last)
-                yield from rows
-                last = rows[-1]['fila'] if rows else last
-        yield from _new_rows(workspace, table, last)
-    finally:
-        shutil.rmtree(workspace, ignore_errors=True)
-    if not turn and (failed or table == 'profiles'):
-        raise ToolError('Su fuente no respondió. Se puede reintentar en unos minutos.')
-
-
-def _new_rows(workspace, table, last):
-    with closing(sqlite3.connect(workspace / 'data.db', timeout=20)) as db:
-        db.row_factory = sqlite3.Row
-        return db.execute(f'SELECT rowid AS fila, * FROM {table} WHERE rowid > ?', (last,)).fetchall()
+    return _checked(run, q, 'maigret', '--no-recursion', '--no-progressbar', '--no-color',
+                    '--timeout', '15', '--max-connections', '40' if TOR.hidden else '10', '--dns-resolver', 'threaded')
 
 
 def whatsmyname(q, run):
-    (run.tmp / 'usuarios.txt').write_text(f'{q}\n{DECOY}\n', encoding='utf-8')
-    for row in _recon(run, 'recon/profiles-profiles/profiler', 'usuarios.txt', 'profiles'):
-        yield profile(row['resource'], row['url'], q, row['username'])
+    return _profiles(run, q, 'recon-ng', ROOT / 'sitios.py', q, DECOY)
+
+
+def plain(text):
+    return ''.join(c for c in unicodedata.normalize('NFKD', text) if not unicodedata.combining(c)).casefold()
+
+
+GIVEN = set('alberto alejandra alejandro alonso ana andrea andres angel angeles antonio beatriz carlos carmen carolina cecilia cristina daniel daniela '
+            'david de del diego eduardo elena enrique ernesto esteban eugenia felipe fernanda fernando francisco gabriel gabriela gerardo guadalupe '
+            'guillermo ignacio isabel javier jesus jimena jorge jose juan la las laura los lourdes lucia luis luisa manuel marcela maria mario martin '
+            'mauricio mercedes miguel oscar pablo paola patricia paula pedro pilar rafael ramon ricardo roberto rocio rosa sergio sofia teresa valeria '
+            'veronica victoria virginia'.split())
+
+
+def short_name(q):
+    words = q.split()
+    if len(words) < 3:
+        return None
+    surname = 2 if len(words) > 3 else 1
+    while surname < len(words) - 1 and plain(words[surname]) in GIVEN:
+        surname += 1
+    return f'{words[0]} {words[surname]}'
+
+
+def fits(q, name):
+    known = re.findall(r'\w+', plain(q))
+    return all(word in known or len(word) == 1 and any(other.startswith(word) for other in known) for word in re.findall(r'\w+', plain(name)))
+
+
+def also_short(engine):
+    @wraps(engine)
+    def ask(q, run):
+        yield from engine(q, run)
+        if short := short_name(q):
+            yield from (f for f in engine(short, run) if fits(q, f['datos'].get('Nombre') or f['titulo']))
+    return ask
+
+
+def called(q, name):
+    return all(word in plain(name) for word in plain(q).split())
+
+
+def person(q, name, url, *aliases, countries=(), **data):
+    if called(q, ' '.join((name, *aliases))):
+        yield found('Personas con ese nombre', name, url, key=url, countries=countries, **data)
+
+
+def prose(markup):
+    return ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', markup or '')).split())[:300]
+
+
+def short(url):
+    return re.sub(r'^https?://(?:www\.)?', '', url).rstrip('/')
+
+
+DUCK = 'https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion'
+NETWORKS = {'Instagram': 'instagram.com/', 'Facebook': 'facebook.com/', 'TikTok': 'tiktok.com/@', 'X': 'x.com/'}
+
+
+def duck(query):
+    page = fetch_json(f'{DUCK if TOR.hidden else "https://lite.duckduckgo.com"}/lite/?q={quote(query, safe="")}', tries=2, read=text)
+    if 'anomaly-modal' in page:
+        raise ToolError('DuckDuckGo pide comprobar que no es un robot. Se puede reintentar en unos minutos.')
+    for link, title, about in re.findall(r'''href="([^"]+)" class='result-link'>(.*?)</a>(?:(?:(?!result-link).)*?class='result-snippet'>(.*?)</td>)?''', page, re.S):
+        url = parse_qs(urlsplit(html.unescape(link)).query).get('uddg', [link])[0]
+        user, home = account(url)
+        title, site = prose(title), f'.{urlsplit(home).hostname or ""}'.split('.')[-2]
+        exact = 'profile.php' in home or urlsplit(url).path.strip('/').lower() == urlsplit(home).path.strip('/').lower()
+        front = 2 if exact else int(f'(@{user}) • '.lower() in title.lower())
+        name, *rest = re.split(rf'(?:^| )\((?:@|{re.escape(user)}\))| [•|/-] (?:{site}|Posts)\b|^{site}$', title, flags=re.I)
+        yield user, home, front, name if front and (rest or 'facebook.com' in home) else '', prose(re.sub(r'</?b>', '', about))
+
+
+def indexed(home):
+    user = re.split('[/=]', home)[-1].lstrip('@')
+    for query in (f'"{user}" site:{urlsplit(home).hostname.removeprefix("www.")}', f'site:{short(home)}'):
+        pages = [page for page in duck(query) if short(page[1]).lower() == short(home).lower()]
+        if pages:
+            _, url, front, name, about = max(pages, key=lambda page: page[2])
+            return url, {'Nombre': name, 'Descripción': about if front else ''}
+    return None
+
+
+def duck_user(q, run):
+    for site, root in NETWORKS.items():
+        if hit := indexed(account(f'https://{root}{q}')[1]):
+            yield profile(site, hit[0], q, **hit[1])
+
+
+def duck_people(q, run):
+    name = short_name(q) or q
+    more = ' '.join((*(word for word in q.split() if word not in name.split()), run.area.place, *run.area.names[:1]))
+    for root in NETWORKS.values():
+        site = root.partition('/')[0]
+        for query in dict.fromkeys(' '.join(f'"{name}" {words} site:{site}'.split()) for words in (more, '')):
+            for user, home, front, shown, about in duck(query):
+                if front and (user or 'profile.php' in home) and (name == q or fits(q, shown)):
+                    yield from person(name, shown, home, Usuario=user, Descripción=about)
+
+
+def duck_profile(url, run):
+    if 'linkedin.' in url:
+        run.notice = 'DuckDuckGo pide comprobar que no es un robot cuando se pregunta por LinkedIn.'
+    elif (hit := indexed(url)) and any(hit[1].values()):
+        yield found('Datos del perfil', short(url), url, **hit[1])
+    else:
+        run.notice = 'DuckDuckGo no tiene guardado ese perfil.'
+
+
+def read_profile(url, run):
+    state, info = 0, {}
+    for line in run('socid', url):
+        if line.startswith('{'):
+            row = json.loads(line)
+            state, info = state or row['estado'], {**row['info'], **info}
+    if info:
+        data = {'Usuario': info.get('username')}
+        for name, value in info.items():
+            if 'links' not in name:
+                data.update(fact(name, ', '.join(map(str, value)) if isinstance(value, list) else str(value)))
+        yield found('Datos del perfil', short(url), url, **data)
+        texts = ' '.join(str(value) for name, value in info.items() if name not in NOISE and 'image' not in name)
+        for mail in mails(texts):
+            yield found('Correos', mail, url, **{'Publicado en': short(url)})
+        for link in dict.fromkeys(link.rstrip('.,;:!?') for link in re.findall(r'''https?://[^\s"'<>()\[\]{}]+''', texts)):
+            if short(link) != short(url):
+                yield found('Enlaces del perfil', short(link), link)
+    elif state in (404, 410):
+        run.notice = 'Ese perfil no existe o se borró.'
+    elif state == 200:
+        run.notice = 'No se pudo leer: esa red pide una cuenta o carga los datos aparte.'
+    else:
+        raise ToolError(f'El sitio rechazó la conexión ({state}), algo habitual con la red Tor.' if state else 'El sitio no respondió. Se puede reintentar en unos minutos.')
+
+
+@also_short
+def bluesky(q, run):
+    for row in fetch_json('https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors?limit=100&q=' + quote(q, safe=''), tries=2)['actors']:
+        yield from person(q, row.get('displayName') or row['handle'], f'https://bsky.app/profile/{row["handle"]}', row['handle'], **{
+            'Usuario': row['handle'].removesuffix('.bsky.social'), 'Biografía': prose(row.get('description')), 'Cuenta creada': row.get('createdAt', '')[:10]})
+
+
+@also_short
+def mastodon(q, run):
+    for row in fetch_json('https://mastodon.social/api/v2/search?type=accounts&limit=40&q=' + quote(q, safe=''), tries=2)['accounts']:
+        yield from person(q, row['display_name'] or row['username'], row['url'], row['username'], **{
+            'Usuario': row['username'], 'Biografía': prose(row['note']), 'Cuenta creada': row['created_at'][:10]})
+
+
+@also_short
+def github_people(q, run):
+    query = f'fullname:"{q}"' + ''.join(f' location:"{word}"' for word in run.area.words)
+    for row in fetch_json('https://api.github.com/search/users?per_page=100&q=' + quote(query, safe=''), tries=2,
+                          accept='application/vnd.github.text-match+json')['items']:
+        name = next((match['fragment'] for match in row.get('text_matches', []) if match['property'] == 'name'), row['login'])
+        yield from person(q, name, row['html_url'], q, countries=(run.area.country,), Usuario=row['login'])
+
+
+@also_short
+def stack_overflow(q, run):
+    for row in fetch_json('https://api.stackexchange.com/2.3/users?site=stackoverflow&pagesize=100&order=desc&sort=reputation&inname='
+                          + quote(q, safe=''), tries=2)['items']:
+        yield from person(q, html.unescape(row['display_name']), row['link'], Ubicación=html.unescape(row.get('location', '')), Reputación=row['reputation'])
+
+
+def channels(answer):
+    rows = []
+
+    def look(part):
+        if isinstance(part.get('channelRenderer'), dict):
+            rows.append(part['channelRenderer'])
+        return part
+    json.load(answer, object_hook=look)
+    return rows
+
+
+@also_short
+def youtube(q, run):
+    body = json.dumps({'context': {'client': {'clientName': 'WEB', 'clientVersion': '2.20261201.00.00', 'hl': 'es'}}, 'query': q, 'params': 'EgIQAg=='}).encode()
+    for row in fetch_json('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', tries=2, read=channels, body=body):
+        path = row['navigationEndpoint']['browseEndpoint']['canonicalBaseUrl']
+        yield from person(q, row['title']['simpleText'], f'https://www.youtube.com{path}', Usuario=path[2:] if path.startswith('/@') else '',
+                          Biografía=''.join(part['text'] for part in row.get('descriptionSnippet', {}).get('runs', [])),
+                          Seguidores=row.get('videoCountText', {}).get('simpleText'))
+
+
+@also_short
+def substack(q, run):
+    for row in fetch_json('https://substack.com/api/v1/profile/search?page=0&query=' + quote(q, safe=''), tries=2)['results']:
+        yield from person(q, row['name'] or '', f'https://substack.com/@{row["handle"]}', **{
+            'Usuario': row['handle'], 'Biografía': prose(row['bio']), 'Cuenta creada': (row['profile_set_up_at'] or '')[:10]})
+
+
+@also_short
+def flickr(q, run):
+    page = fetch_json('https://www.flickr.com/search/people/?username=' + quote(q, safe=''), tries=2, read=text)
+    for alias, user, name in re.findall(r'"pathAlias":"([^"]+)","username":("(?:[^"\\]|\\.)*"),"realname":("(?:[^"\\]|\\.)*")', page):
+        user, name = json.loads(user), json.loads(name)
+        yield from person(q, name or user, f'https://www.flickr.com/people/{alias}/', user, Usuario=alias)
+
+
+@also_short
+def pgp(q, run):
+    try:
+        page = fetch_json('https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search=' + quote(q, safe=''), tries=2, absent=404, read=text) or ''
+    except ToolError:
+        raise ToolError('No respondió. Con los nombres muy comunes ese servidor falla.') from None
+    for owner in map(unquote, re.findall(r'^uid:([^:]*)', page, re.M)):
+        name = owner.partition('<')[0].strip()
+        for mail in mails(owner) if called(q, name) else ():
+            yield found('Correos', mail, Nombre=name)
+
+
+@also_short
+def offshore(q, run):
+    query = json.dumps({'query': q, 'type': 'Officer', 'limit': 100}).encode()
+    for row in fetch_json('https://offshoreleaks.icij.org/api/v1/reconcile', tries=2, body=query)['result']:
+        leak = re.search(r'from the (.+?)(?: data)?\.$', row['description'])
+        yield from person(q, row['name'].strip(), f'https://offshoreleaks.icij.org/nodes/{row["id"]}', Fuente=leak and leak[1])
+
+
+@also_short
+def wikidata(q, run):
+    def ask(query):
+        for left in (2, 1, 0):
+            answer = fetch_json('https://www.wikidata.org/w/api.php?format=json&action=' + query, tries=2)
+            if 'error' not in answer:
+                return answer
+            if left:
+                time.sleep(4)
+        raise ToolError('Su buscador está saturado. Se puede reintentar en unos minutos.')
+
+    def search(query, limit):
+        return ask(f'query&list=search&srlimit={limit}&srsearch=' + quote(query, safe=''))['query']['search']
+    nation = search(f'haswbstatement:P297={run.area.country}', 1) if run.area.country else []
+    rows = search(f'"{q}" haswbstatement:P31=Q5' + ''.join(f' haswbstatement:P27={row["title"]}' for row in nation), 50)
+    if not rows:
+        return
+    ids = '%7C'.join(row['title'] for row in rows)
+    entities = ask('wbgetentities&props=labels%7Caliases%7Cdescriptions&languages=es&languagefallback=1&ids=' + ids)['entities']
+    for number, who in entities.items():
+        name, what = (who[part].get('es', {}).get('value', '') for part in ('labels', 'descriptions'))
+        yield from person(q, name or number, f'https://www.wikidata.org/wiki/{number}', *(a['value'] for a in who['aliases'].get('es', [])),
+                          countries=(run.area.country if nation else '',), Descripción=what)
+
+
+@also_short
+def orcid(q, run):
+    near = ' OR '.join(f'text:"{word}"' for word in run.area.words)
+    query = quote(f'given-and-family-names:"{q}"' + (f' AND ({near})' if near else ''), safe='')
+    for row in fetch_json(f'https://pub.orcid.org/v3.0/expanded-search/?rows=100&q={query}', tries=2)['expanded-result'] or []:
+        name = ' '.join(filter(None, (row['given-names'], row['family-names'])))
+        yield from person(q, row['credit-name'] or name, f'https://orcid.org/{row["orcid-id"]}', q, countries=(run.area.country,),
+                          Instituciones=', '.join(row['institution-name'][:5]))
+
+
+WORKS = {'article': 'Artículo', 'bachelorThesis': 'Tesis de grado', 'masterThesis': 'Tesis de maestría', 'doctoralThesis': 'Tesis doctoral',
+         'book': 'Libro', 'bookPart': 'Capítulo de un libro', 'report': 'Informe'}
+
+
+@also_short
+def theses(q, run):
+    fields = ''.join(f'&field%5B%5D={name}' for name in ('id', 'title', 'authors', 'formats', 'urls', 'publicationDates', 'institutions'))
+    near = '&filter%5B%5D=' + quote(f'network_acronym_str:"{run.area.country}"') if run.area.country else ''
+    for row in fetch_json('https://buscador.lareferencia.info/api/v1/search?type=Author&limit=100&lookfor=' + quote(q, safe='') + fields + near,
+                          tries=2).get('records', []):
+        for author in (*row['authors']['primary'], *row['authors']['secondary']):
+            if set(plain(q).split()) <= set(re.findall(r'\w+', plain(author))):
+                yield found('Tesis y publicaciones', row['title'], next((link['url'] for link in row.get('urls') or []), None), key=row['id'],
+                            countries=re.findall(r'^[A-Z]{2}(?=_)', row['id']), Nombre=' '.join(reversed(author.split(', ', 1))),
+                            Tipo=', '.join(WORKS.get(kind, kind) for kind in row['formats']), Fecha=', '.join(row['publicationDates'][:1]),
+                            Institución=', '.join(row['institutions']))
+                break
+
+
+MOST_VOTERS = 300
+VOTERS_PAGE = 'https://www.tse.go.cr/descarga_padron.html'
+
+
+def voters_file():
+    return guardado.FILE.with_name('padron-cr.zip')
+
+
+def voters(q, run):
+    if not voters_file().exists():
+        raise ToolError('Falta el archivo del padrón.')
+    near, away, place = [], 0, set(plain(run.area.place).split())
+    for number, name, town in padron.find(voters_file(), q, lambda: run.search.stopped):
+        if place <= set(re.findall(r'\w+', plain(town))):
+            near.append((not plain(name).startswith(plain(q)), plain(name), name, number, town))
+        else:
+            away += 1
+    if run.search.stopped:
+        raise ToolError('Detenida.')
+    for _, _, name, number, town in sorted(near)[:MOST_VOTERS]:
+        yield found('Padrón electoral de Costa Rica', name, key=number, countries=('CR',), Cédula=number, **{'Vota en': town})
+    run.notice = ' '.join(filter(None, (
+        len(near) > MOST_VOTERS and f'Coinciden {len(near)} personas y se muestran {MOST_VOTERS}: con el segundo apellido o un lugar salen menos.',
+        away and f'Con ese nombre hay {away} más que votan en otros lugares.')))
 
 
 def whois_contacts(q, run):
-    for row in _recon(run, 'recon/domains-contacts/whois_pocs', q, 'contacts'):
+    workspace, failed = HOME / '.recon-ng/workspaces' / f'panel_{run.tmp.name}', False
+    try:
+        for line in run('recon-ng', RECON / 'recon-cli', '--stealth', '-w', workspace.name, '-m', 'recon/domains-contacts/whois_pocs',
+                        '-o', f'SOURCE={q}', '-x'):
+            failed = failed or bool(re.match(r'\[!\] (?!Expecting value|Something broken)', line))
+        with closing(sqlite3.connect(workspace / 'data.db', timeout=20)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute('SELECT * FROM contacts').fetchall()
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+    for row in rows:
         name = ' '.join(filter(None, (row['first_name'], row['last_name'])))
         if row['email'] or name:
             yield found('Contactos (WHOIS)', row['email'] or name, **{
                 'Nombre': name, 'Teléfono': row['phone'], 'Zona': row['region'], 'País': row['country']})
+    if failed:
+        raise ToolError('Su fuente no respondió. Se puede reintentar en unos minutos.')
 
 
 def accounts(lines, run):
@@ -484,13 +895,60 @@ def xposedornot(q, run):
                     Fecha=leak['xposed_date'], **{'Datos filtrados': ', '.join(data)})
 
 
-def github(q, run):
-    info = fetch_json('https://api.github.com/search/commits?per_page=30&q=author-email:' + quote(q, safe=''), tries=2) or {}
+def commits(query):
+    info = fetch_json('https://api.github.com/search/commits?per_page=100&q=' + quote(query, safe=':'), tries=2, absent=422) or {}
     for row in info.get('items', []):
-        login = (row['author'] or {}).get('login')
-        if login and login != 'invalid-email-address':
-            yield found('Cuentas registradas', 'github.com', f'https://github.com/{login}', Usuario=login,
-                        Nombre=row['commit']['author']['name'])
+        login = (row['author'] or {}).get('login', '').replace('invalid-email-address', '')
+        yield login, row['commit']['author']['name'], row['commit']['author']['email'], row.get('html_url')
+
+
+def github(q, run):
+    for login, name, mail, _ in commits(f'author-email:{q}'):
+        if login and mail.lower() == q.lower():
+            yield found('Cuentas registradas', 'github.com', f'https://github.com/{login}', Usuario=login, Nombre=name)
+
+
+def github_user(q, run):
+    for login, name, address, url in commits(f'author:{q}'):
+        for mail in mails(address):
+            yield found('Correos', mail, url, Nombre=name, Usuario=login)
+
+
+@also_short
+def github_mails(q, run):
+    for login, name, address, url in commits(f'author-name:"{q}"'):
+        for mail in mails(address) if called(q, name) else ():
+            yield found('Correos', mail, url, Nombre=name, Usuario=login)
+
+
+def github_name(q, run):
+    yield from github_people(q, run)
+    yield from github_mails(q, run)
+
+
+MAILBOXES = 'gmail.com outlook.com hotmail.com live.com outlook.es hotmail.es yahoo.com yahoo.es icloud.com'.split()
+
+
+def likely_mails(q, run):
+    def look(box):
+        mail, seen, who, lost = f'{q}@{box}'.lower(), [], {}, 0
+        try:
+            if card := fetch_json(f'https://gravatar.com/{hashlib.md5(mail.encode()).hexdigest()}.json', tries=2, absent=404):
+                seen, who = ['Gravatar'], card['entry'][0]
+            if box != 'gmail.com':
+                answer = fetch_json('https://login.microsoftonline.com/common/GetCredentialType', tries=2,
+                                    body=json.dumps({'Username': mail, 'isOtherIdpSupported': True}).encode())
+                lost = int(bool(answer.get('ThrottleStatus')))
+                seen += ['Microsoft'] * (not lost and answer.get('IfExistsResult') in (0, 5, 6))
+        except ToolError:
+            lost = 1
+        return lost, seen and found('Correos posibles', mail, who.get('profileUrl'), Nombre=who.get('displayName'), Usuario=who.get('preferredUsername'),
+                                    Ubicación=who.get('currentLocation'), Biografía=who.get('aboutMe'), **{'Comprobado en': ' y '.join(seen)})
+    with ThreadPoolExecutor(5) as pool:
+        for lost, hit in pool.map(look, MAILBOXES):
+            run.missed += lost
+            if hit:
+                yield hit
 
 
 PHONE_LABELS = {'Local': 'Formato local', 'E164': 'Formato internacional', 'Country': 'País', 'Carrier': 'Operador',
@@ -713,10 +1171,46 @@ CATALOG = [
          hace='Revisa los 500 sitios más populares y saca datos del perfil: nombre, biografía, seguidores.',
          sitio='https://github.com/soxoj/maigret', motores={'usuario': maigret}),
     dict(id='whatsmyname', nombre='WhatsMyName', categoria='Usuarios y personas', programa='recon-ng',
-         hace='Comprueba el usuario en la lista de casi 700 sitios de WhatsMyName, con el motor de Recon-ng.',
+         hace='Comprueba el usuario en los casi 700 sitios de la lista de WhatsMyName.',
          sitio='https://whatsmyname.app', motores={'usuario': whatsmyname}),
+    dict(id='duckduckgo', nombre='DuckDuckGo', categoria='Usuarios y personas',
+         hace='Encuentra cuentas de Instagram, Facebook, TikTok y X sin iniciar sesión. Da las que ese buscador tiene guardadas, no todas.',
+         sitio='https://duckduckgo.com', motores={'usuario': duck_user, 'nombre': duck_people, 'perfil': duck_profile}),
+    dict(id='socid', nombre='Socid Extractor', categoria='Usuarios y personas', programa='maigret',
+         hace='Lee los datos públicos de un perfil a partir de su enlace: nombre, biografía, fechas, otras cuentas y correos.',
+         sitio='https://github.com/soxoj/socid-extractor', motores={'perfil': read_profile}),
+    dict(id='youtube', nombre='YouTube', categoria='Usuarios y personas', hace='Encuentra canales por el nombre de la persona.',
+         sitio='https://www.youtube.com', motores={'nombre': youtube}),
+    dict(id='bluesky', nombre='Bluesky', categoria='Usuarios y personas', hace='Encuentra cuentas de esa red por el nombre de la persona.',
+         sitio='https://bsky.app', motores={'nombre': bluesky}),
+    dict(id='mastodon', nombre='Mastodon', categoria='Usuarios y personas',
+         hace='Encuentra cuentas de Mastodon, y de las redes conectadas con ella, por el nombre de la persona.',
+         sitio='https://mastodon.social', motores={'nombre': mastodon}),
+    dict(id='substack', nombre='Substack', categoria='Usuarios y personas', hace='Encuentra a quien escribe o lee boletines, por el nombre de la persona.',
+         sitio='https://substack.com', motores={'nombre': substack}),
+    dict(id='flickr', nombre='Flickr', categoria='Usuarios y personas', hace='Encuentra cuentas de fotos por el nombre de la persona.',
+         sitio='https://www.flickr.com', motores={'nombre': flickr}),
+    dict(id='stackoverflow', nombre='Stack Overflow', categoria='Usuarios y personas',
+         hace='Encuentra cuentas de ese foro de programación por el nombre de la persona.', sitio='https://stackoverflow.com',
+         motores={'nombre': stack_overflow}),
+    dict(id='wikidata', nombre='Wikidata', categoria='Usuarios y personas',
+         hace='Dice si hay alguien conocido que se llame así y quién es.', sitio='https://www.wikidata.org', motores={'nombre': wikidata}),
+    dict(id='orcid', nombre='ORCID', categoria='Usuarios y personas',
+         hace='Registro mundial de investigadores y académicos, con sus instituciones.', sitio='https://orcid.org', motores={'nombre': orcid}),
+    dict(id='lareferencia', nombre='LA Referencia', categoria='Registros públicos',
+         hace='Tesis y publicaciones de universidades de América Latina y España, por autor.', sitio='https://www.lareferencia.info',
+         motores={'nombre': theses}),
+    dict(id='padron', nombre='Padrón de Costa Rica', categoria='Registros públicos', pais='CR', archivo=voters_file,
+         hace='Cédula y lugar de votación de los costarricenses mayores de edad. Se busca en esta computadora, así que nadie se entera.',
+         sitio=VOTERS_PAGE, motores={'nombre': voters}, prueba='María Rodríguez'),
+    dict(id='registro-civil', nombre='Registro Civil de Costa Rica', categoria='Registros públicos', pais='CR', sin_tor='Padrón de Costa Rica',
+         hace='Nombre completo, fecha de nacimiento y nacionalidad. Pide una cuenta con la cédula, y el TSE guarda quién consulta a quién.',
+         sitio='https://www.tse.go.cr', enlaces={'nombre': [('Abrir y pegar', 'https://servicioselectorales.tse.go.cr/TSE.AutoRegistro.Web/')]}),
+    dict(id='offshore', nombre='Offshore Leaks', categoria='Registros públicos',
+         hace='Nombres de los Papeles de Panamá, los de Pandora y otras filtraciones de sociedades. Aparecer no implica nada ilegal.',
+         sitio='https://offshoreleaks.icij.org', motores={'nombre': offshore}),
     dict(id='holehe', nombre='Holehe', categoria='Correos', programa='holehe',
-         hace='Dice en cuáles de unos 120 sitios está registrado el correo.', sitio='https://github.com/megadose/holehe',
+         hace=f'Dice en cuáles de {len(HOLEHE)} sitios está registrado el correo.', sitio='https://github.com/megadose/holehe',
          motores={'correo': holehe}),
     dict(id='user-scanner', nombre='User Scanner', categoria='Correos', programa='user-scanner',
          hace='Dice en cuáles de otros 44 sitios está registrado el correo, como Dropbox o Pinterest.',
@@ -727,8 +1221,14 @@ CATALOG = [
     dict(id='xposedornot', nombre='XposedOrNot', categoria='Correos',
          hace='Dice en qué filtraciones de datos salió el correo: de qué sitio, cuándo y qué datos.', sitio='https://xposedornot.com',
          motores={'correo': xposedornot}),
-    dict(id='github', nombre='GitHub', categoria='Correos', hace='Encuentra la cuenta que publicó código con ese correo.',
-         sitio='https://github.com', motores={'correo': github}),
+    dict(id='github', nombre='GitHub', categoria='Correos',
+         hace='Encuentra cuentas por el nombre o el correo de la persona, y los correos con los que publicó código.',
+         sitio='https://github.com', motores={'nombre': github_name, 'usuario': github_user, 'correo': github}),
+    dict(id='correos-probables', nombre='Correos probables', categoria='Correos',
+         hace='Junta el usuario con Gmail, Outlook, Yahoo y otros seis, y da los correos que existen. No prueba de quién son.',
+         sitio='https://gravatar.com', motores={'usuario': likely_mails}, prueba='test'),
+    dict(id='pgp', nombre='Claves PGP', categoria='Correos', hace='Correos de quien publicó una clave de cifrado con su nombre.',
+         sitio='https://keyserver.ubuntu.com', motores={'nombre': pgp}, prueba='Ada Lovelace'),
     dict(id='theharvester', nombre='theHarvester', categoria='Correos', programa='theharvester',
          hace='Reúne correos, subdominios e IPs de una organización en 11 fuentes públicas. Es la más lenta.',
          sitio='https://github.com/laramies/theHarvester', motores={'dominio': theharvester}),
@@ -778,12 +1278,18 @@ CATALOG = [
          enlaces={'usuario': [('Menciones exactas', google('"{q}"')), ('En redes', google(
                       '"{q}" (site:instagram.com OR site:facebook.com OR site:x.com OR site:tiktok.com OR site:linkedin.com)')),
                       ('En documentos', google('"{q}" ' + DOCS))],
+                  'nombre': [('Menciones exactas', google('"{q}"{cerca}') + '{region}'),
+                             ('En LinkedIn', google('"{q}"{cerca}{pais} site:linkedin.com/in')),
+                             ('En redes', google('"{q}"{cerca}{pais} (site:facebook.com OR site:instagram.com OR site:x.com OR site:tiktok.com)')),
+                             ('En sitios del gobierno', google('"{q}" {gobierno}')),
+                             ('En documentos', google('"{q}"{cerca} ' + DOCS) + '{region}')],
+                  'perfil': [('Páginas que lo enlazan', google('"{perfil}"'))],
                   'correo': [('Menciones exactas', google('"{q}"')), ('En documentos', google('"{q}" ' + DOCS)),
                              ('En textos filtrados', google('"{q}" (site:pastebin.com OR site:ghostbin.com OR site:rentry.co)'))],
                   'telefono': [('Menciones exactas', google('"{q}"'))],
                   'dominio': [('Páginas indexadas', google('site:{q}')), ('Documentos', google('site:{q} ' + DOCS)),
                               ('Carpetas abiertas', google('site:{q} intitle:"index of"')), ('Correos', google('"@{q}"'))],
-                  'google': [('Buscar en Google', google('{q}'))]}),
+                  'google': [('Buscar en Google', google('{q}') + '{region}')]}),
     dict(id='flightradar', nombre='Flightradar24', categoria='Transporte', hace='Rastreo de vuelos en tiempo real.',
          sitio='https://www.flightradar24.com',
          enlaces={'vuelo': [('Como número de vuelo', 'https://www.flightradar24.com/data/flights/{q}'),
@@ -798,7 +1304,7 @@ CATALOG = [
          hace='Se consultan diferentes fuentes públicas a la vez, según el dato.', sitio='https://github.com/smicallef/spiderfoot',
          motores={kind: spiderfoot(kind) for kind in SPIDERFOOT_MODULES}, lanzar=('Abrir su interfaz completa', open_spiderfoot)),
     dict(id='recon-ng', nombre='Recon-ng', categoria='Marcos y automatización', programa='recon-ng',
-         hace='Contactos publicados en el registro WHOIS. También es el motor de WhatsMyName.',
+         hace='Contactos publicados en el registro WHOIS.',
          sitio='https://github.com/lanmaster53/recon-ng', motores={'dominio': whois_contacts}, lanzar=('Abrir su consola', open_recon)),
     dict(id='maltego', nombre='Maltego', categoria='Marcos y automatización',
          hace='Dibuja relaciones entre personas, dominios y correos. Es un programa aparte: se descarga y pide cuenta.',
@@ -808,9 +1314,31 @@ CATALOG = [
 ]
 
 
-def links(kind, value):
+SAMPLES = {'usuario': 'octocat', 'perfil': 'https://github.com/octocat', 'nombre': 'John Smith', 'correo': 'test@example.com', 'telefono': '+12025550123', 'dominio': 'example.com',
+           'ip': '1.1.1.1', 'pagina': 'https://example.com/', 'archivo': ROOT / 'panel.ico'}
+
+
+def ready(tool):
+    if 'archivo' in tool:
+        return tool['archivo']().exists()
+    return 'programa' not in tool or all(p.exists() for p in (TOOLS / tool['programa'], PROGRAMS[tool['programa']][0]))
+
+
+def samples():
+    chosen = {t['id']: (t, *next(iter(t['motores'].items()))) for t in CATALOG if t.get('motores') and not (TOR.hidden and 'sin_tor' in t)
+              and ('archivo' not in t or ready(t))}
+    return {name: lambda _, run, value=tool.get('prueba', SAMPLES[kind]), engine=engine: engine(value, run)
+            for name, (tool, kind, engine) in chosen.items()}
+
+
+def links(kind, value, area=Area()):
     ship = {7: 'imo', 9: 'mmsi'}.get(len(value)) if value.isdigit() else None
-    fields = {'q': quote(value, safe=''), 'barco': f'details/ships/{ship}:{value}' if ship else 'home/'}
+    fields = {'q': quote(value, safe=''), 'barco': f'details/ships/{ship}:{value}' if ship else 'home/', 'perfil': quote(short(value), safe=''),
+              'cerca': area.place and quote(f' "{area.place}"'), 'pais': ''.join(quote(f' "{name}"') for name in area.names[:1]), 'region': ''}
+    if area.country:
+        fields['region'] = f'&cr=country{area.country}'
+        end = {'GB': 'uk'}.get(area.country, area.country.lower())
+        fields['gobierno'] = quote('site:gov' if area.country == 'US' else '({})'.format(' OR '.join(f'site:{name}.{end}' for name in ('go', 'gob', 'gov', 'gub', 'gouv'))))
     if place := COORDS.fullmatch(value):
         fields['lat'], fields['lng'] = place.groups()
     out = []
@@ -823,21 +1351,20 @@ def links(kind, value):
             except KeyError:
                 continue
             out.append({'id': f'{tool["id"]}:{i}', 'texto': text, 'url': url,
-                        'copiar': fields['q'] not in url and '{lat}' not in template})
+                        'copiar': fields['q'] not in url and not re.search('{(?:lat|perfil)}', template)})
     return out
 
 
 def public_catalog():
     return [{'id': t['id'], 'nombre': t['nombre'], 'categoria': t['categoria'], 'hace': t['hace'], 'sitio': t['sitio'],
-             'instalada': 'programa' not in t or all(p.exists() for p in (TOOLS / t['programa'], PROGRAMS[t['programa']][0])),
-             'sin_tor': t.get('sin_tor'), 'motores': list(t.get('motores', {})),
+             'instalada': ready(t), 'archivo': 'archivo' in t, 'pais': t.get('pais'), 'sin_tor': t.get('sin_tor'), 'motores': list(t.get('motores', {})),
              'enlaces': {kind: [{'id': f'{t["id"]}:{i}', 'texto': text} for i, (text, _) in enumerate(rows)]
                          for kind, rows in t.get('enlaces', {}).items()},
              'lanzar': t['lanzar'][0] if 'lanzar' in t else None} for t in CATALOG]
 
 
 FILES = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/guardado.js': ('guardado.js', 'text/javascript'),
-         '/style.css': ('style.css', 'text/css')}
+         '/pistas.js': ('pistas.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
@@ -875,9 +1402,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self.trusted():
             return
         read = {'/api/catalogo': public_catalog, '/api/estado': state, '/api/historial': guardado.history,
-                '/api/fichas': guardado.people}.get(self.path)
+                '/api/fichas': guardado.people, '/api/pais': lambda: guardado.setting('pais', '')}.get(self.path)
         if read:
             return self.reply(200, read())
+        if self.path == '/api/copia':
+            return self.reply(200, guardado.copy(), 'application/octet-stream')
         if self.path not in FILES:
             return self.send_error(404)
         name, kind = FILES[self.path]
@@ -889,49 +1418,69 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == '/api/imagen':
                 return self.image()
-            if self.path != '/api/buscar' and self.path not in ACTIONS:
+            if self.path == '/api/padron':
+                return self.voters()
+            if self.path not in ('/api/buscar', '/api/comprobar', *ACTIONS):
                 return self.send_error(404)
             data = json.loads(self.rfile.read(min(self.length(), 1 << 20)))
             if self.path == '/api/buscar':
                 return self.search(data)
+            if self.path == '/api/comprobar':
+                require_tor()
+                return self.stream(None, None, samples())
             self.reply(200, ACTIONS[self.path](data))
         except (ValueError, KeyError, ToolError, sqlite3.Error) as e:
             self.reply(400, {'error': str(e)})
 
     def search(self, data):
-        kind = data['tipo']
+        kind, area = data['tipo'], where(data)
         value = clean(kind, data['valor'])
         require_tor()
         engines = {t['id']: t['motores'][kind] for t in CATALOG if t['id'] in data['herramientas'] and kind in t.get('motores', {})
                    and not (TOR.hidden and t.get('sin_tor'))}
         if not engines:
             raise ValueError('Ninguna de las herramientas marcadas acepta la red Tor. Solo funcionan con «Ocultar mi IP» apagado.')
-        self.stream(kind, value, engines)
+        self.stream(kind, value, engines, area)
 
-    def image(self):
+    def receive(self, path):
         left = self.length()
         if not 0 < left <= 200 << 20:
             raise ValueError('El archivo está vacío o pesa más de 200 MB.')
+        with path.open('wb') as out:
+            while left:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    raise ValueError('El archivo no llegó completo.')
+                out.write(chunk)
+                left -= len(chunk)
+
+    def voters(self):
+        with scratch() as tmp:
+            path = Path(tmp) / 'padron.zip'
+            self.receive(path)
+            padron.check(path)
+            require_idle()
+            voters_file().parent.mkdir(parents=True, exist_ok=True)
+            path.replace(voters_file())
+        self.reply(200, None)
+
+    def image(self):
         with scratch() as tmp:
             path = Path(tmp) / 'imagen'
-            with path.open('wb') as out:
-                while left:
-                    chunk = self.rfile.read(min(left, 1 << 20))
-                    if not chunk:
-                        raise ValueError('El archivo no llegó completo.')
-                    out.write(chunk)
-                    left -= len(chunk)
+            self.receive(path)
             name = unquote(self.headers.get('X-Nombre', ''))[:200] or 'Archivo'
             self.stream('archivo', name, {'exiftool': lambda q, run: exiftool(path, run)})
 
-    def stream(self, kind, value, engines):
-        number = guardado.start(kind, value, TOR.hidden)
-        search, complete = Search(engines, value), False
+    def stream(self, kind, value, engines, area=Area()):
+        shown = area.label(value) if kind == 'nombre' else value
+        number = kind and guardado.start(kind, shown, TOR.hidden)
+        before = number and guardado.previous(number)
+        search, complete = Search(engines, value, area), False
         try:
             self.send_response(200)
             self.send_header('Content-Type', 'application/x-ndjson')
             self.end_headers()
-            self.wfile.write(json.dumps({'tipo': 'inicio', 'id': number, 'valor': value}).encode() + b'\n')
+            self.wfile.write(json.dumps({'tipo': 'inicio', 'id': number, 'valor': shown, 'antes': before}).encode() + b'\n')
             for event in search:
                 self.wfile.write(event.encode() + b'\n')
             complete = not search.stopped
@@ -939,13 +1488,19 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             search.cancel()
-            guardado.finish(number, complete, search.ends, list(search.found.values()))
+            if number:
+                guardado.finish(number, complete, search.ends, list(search.found.values()))
 
 
 def find_links(data):
-    value = clean(data['tipo'], data['valor'])
-    guardado.visit(data['tipo'], value, TOR.hidden)
-    return {'valor': value, 'enlaces': links(data['tipo'], value)}
+    value, area = clean(data['tipo'], data['valor']), where(data)
+    guardado.visit(data['tipo'], area.label(value) if data['tipo'] == 'nombre' else value, TOR.hidden)
+    return {'valor': value, 'enlaces': links(data['tipo'], value, area)}
+
+
+def drop_voters():
+    require_idle()
+    voters_file().unlink(missing_ok=True)
 
 
 def open_links(data):
@@ -960,6 +1515,9 @@ ACTIONS = {
     '/api/lanzar': lambda d: next(t['lanzar'][1] for t in CATALOG if t['id'] == d['id'] and 'lanzar' in t)(),
     '/api/ocultar': lambda d: set_hidden(d['activo']),
     '/api/mi-ip': lambda d: visible_ip(),
+    '/api/pais': lambda d: guardado.set_setting('pais', where(d).country),
+    '/api/padron/quitar': lambda d: drop_voters(),
+    '/api/padron/pagina': lambda d: webbrowser.open(VOTERS_PAGE),
     '/api/limpiar': lambda d: {'cache': clear_cache, 'historial': guardado.clear_history}[d['que']](),
     '/api/busqueda': lambda d: guardado.search(d['id']),
     '/api/guardar': lambda d: guardado.keep(d['id'], d['guardada']),
@@ -1015,7 +1573,7 @@ def main():
         return open_window()
     stop_all()
     if not guardado.locked():
-        resume()
+        TOR.start()
     try:
         if '--servidor' in sys.argv:
             print(f'OSINT Search en http://127.0.0.1:{PORT}/  (Ctrl+C para terminar)', flush=True)

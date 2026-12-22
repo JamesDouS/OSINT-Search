@@ -60,6 +60,25 @@ class Historial(Base):
         self.assertEqual([e['valor'] for e in guardado.history()], ['AM404', 'XA-AMX', 'AM404'])
         self.assertIsNone(guardado.history()[0]['total'])
 
+    def test_la_anterior_es_la_ultima_completa_del_mismo_dato(self):
+        self.assertIsNone(guardado.previous(self.add()))
+        self.add('otro')
+        self.add(complete=False)
+        guardado.visit('usuario', 'octocat', False)
+        found, tools = FOUND, ENDS + [{**ENDS[0], 'herramienta': 'maigret', 'error': 'El sitio no respondió.'}]
+        number = guardado.start('usuario', 'octocat', True)
+        self.assertEqual(guardado.previous(number)['ids'], [f['id'] for f in found])
+        guardado.finish(number, True, tools, found[:1])
+        last = guardado.previous(guardado.start('usuario', 'octocat', True))
+        self.assertEqual((last['ids'], last['herramientas']), ([found[0]['id']], ['sherlock']), 'la que falló no sirve para comparar')
+        self.assertEqual(guardado.search(number)['antes']['ids'], [f['id'] for f in found])
+
+    def test_dos_archivos_con_el_mismo_nombre_no_se_comparan(self):
+        for _ in range(2):
+            number = guardado.start('archivo', 'imagen.png', True)
+            guardado.finish(number, True, ENDS, FOUND)
+        self.assertIsNone(guardado.previous(number))
+
     def test_pedir_una_que_ya_no_esta_lo_explica(self):
         with self.assertRaises(ValueError):
             guardado.search(99)

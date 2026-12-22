@@ -62,7 +62,7 @@ Section
   !insertmacro CERRADO "$INSTDIR" "${NOMBRE}"
   RMDir /r "$INSTDIR\herramientas"
   SetOutPath "$INSTDIR"
-  File panel.py red.py guardado.py cuentas.py index.html app.js guardado.js style.css panel.ico README.md LICENCIAS.txt
+  File panel.py red.py guardado.py cuentas.py sitios.py padron.py perfil.py index.html app.js guardado.js pistas.js style.css panel.ico README.md LICENCIAS.txt
   File /r /x __pycache__ guardia
   File /r /x __pycache__ herramientas
   File /r /x __pycache__ /x keys.db /x workspaces datos
