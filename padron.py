@@ -15,6 +15,11 @@ def fold(text):
 FOLD = bytes(ord(c) if len(c := fold(chr(i))) == 1 and ord(c) < 256 else i for i in range(256))
 
 
+def identity(text):
+    m = re.fullmatch(r'0?(\d)[\s-](\d{1,4})[\s-](\d{1,4})|0?(\d{9})', text.strip())
+    return '' if not m else m[4] or m[1] + m[2].zfill(4) + m[3].zfill(4)
+
+
 def words(raw):
     return re.findall(rb'[A-Z0-9]+', raw)
 
@@ -37,7 +42,8 @@ def check(path):
 
 
 def find(path, name, stopped):
-    wanted = words(fold(name).encode('latin-1', 'ignore'))
+    card = identity(name).encode()
+    wanted = [card] if card else words(fold(name).encode('latin-1', 'ignore'))
     if not wanted:
         return
     longest = max(wanted, key=len)
@@ -54,7 +60,8 @@ def find(path, name, stopped):
                     continue
                 if stopped():
                     return
-                known = words(b' '.join(folded.split(b',')[-3:]))
+                fields = folded.split(b',')
+                known = fields[:1] if card else words(b' '.join(fields[-3:]))
                 if all(word in known for word in wanted):
                     number, code, *_, given, first, last = row.decode('latin-1').split(',')
                     yield f'{number[0]}-{number[1:5]}-{number[5:]}', ' '.join(f'{given} {first} {last}'.split()).title(), towns.get(code, '')

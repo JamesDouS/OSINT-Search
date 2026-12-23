@@ -6,8 +6,8 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 const short = url => url.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
-const { plain, usernames, userOf, COUNTRIES, whereabouts, nearness, nextSearch, isNew, sheet, mindMap } = vm.runInNewContext(
-  `${readFileSync(`${__dirname}/pistas.js`, 'utf8')}; ({ plain, usernames, userOf, COUNTRIES, whereabouts, nearness, nextSearch, isNew, sheet, mindMap })`, { short });
+const { plain, usernames, isIdentity, userOf, COUNTRIES, whereabouts, nearness, nextSearch, isNew, sheet, mindMap, samePerson, proposals } = vm.runInNewContext(
+  `${readFileSync(`${__dirname}/pistas.js`, 'utf8')}; ({ plain, usernames, isIdentity, userOf, COUNTRIES, whereabouts, nearness, nextSearch, isNew, sheet, mindMap, samePerson, proposals })`, { short });
 const same = (actual, expected) => assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected);
 
 test('al filtrar dan igual los acentos y las mayúsculas', () => {
@@ -18,6 +18,11 @@ test('los usuarios probables salen del nombre y el primer apellido', () => {
   const expected = ['juanperez', 'juan.perez', 'juan_perez', 'jperez', 'juanp', 'perezjuan'];
   for (const name of ['Juan Pérez', ' juan  PÉREZ López ', 'Juan Carlos Pérez López']) same(usernames(name), expected);
   for (const nothing of ['', 'Juan', '李 小龙']) same(usernames(nothing), []);
+});
+
+test('una cédula se reconoce y no da usuarios probables', () => {
+  for (const card of ['1-0234-0567', '1 234 567', '102340567', '01-0234-0567']) same([isIdentity(card), usernames(card)], [true, []]);
+  for (const other of ['Juan Pérez', '8888-8888', '12345']) assert.equal(isIdentity(other), false, other);
 });
 
 test('del enlace de un perfil sale el usuario para buscarlo en otras redes', () => {
@@ -85,6 +90,40 @@ test('cada resultado sabe con qué búsqueda sigue', () => {
     ['Enlace de perfil', 'https://x.com/anap', ['perfil', 'https://x.com/anap'], ''],
   ];
   for (const [label, value, expected, url] of cases) same([label, value, nextSearch(label, value, url)], [label, value, expected ?? null]);
+});
+
+const hit = (titulo, url, datos = {}, more = {}) => ({ id: url, grupo: 'Personas con ese nombre', titulo, urls: [url].filter(Boolean), datos, por: ['x'], dudoso: false, ...more });
+const joined = (items, name = 'Ana Pérez') => samePerson(items, name).map(({ items: group, reasons }) => [group.map(i => i.urls[0] ?? i.titulo), reasons]);
+
+test('junta a la misma persona y dice por qué', () => {
+  const items = [hit('Ana Pérez', 'https://a.com/1', { Usuario: 'luna_88' }), hit('Ana Pérez Mora', 'https://b.com/2', { Usuario: 'Luna_88.bsky.social' }),
+    hit('luna_88@example.com', '', {}, { grupo: 'Correos' }), hit('Ana Pérez', 'https://c.com/3', { Biografía: 'Más en https://www.a.com/1' }), hit('Ana Pérez', 'https://d.com/4', { Usuario: 'otra_1' })];
+  same(joined(items), [[['https://a.com/1', 'https://b.com/2', 'luna_88@example.com', 'https://c.com/3'], ['mismo usuario «luna_88»', 'mismo enlace «a.com/1»']]]);
+});
+
+test('un usuario que solo es el nombre no une a dos personas, salvo que coincida la ciudad', () => {
+  const pair = (user, first, second) => joined([hit('Ana Pérez', 'https://a.com/1', { Usuario: user, ...first }), hit('Ana Pérez Mora', 'https://b.com/2', { Usuario: user, ...second })]);
+  for (const user of ['anaperez', 'ana.perez', 'aperez', 'perez', 'anaperezmora']) same(pair(user, {}, {}), []);
+  same(pair('anaperez', { Ubicación: 'Costa Rica' }, { Ubicación: 'Costa Rica' }), []);
+  same(pair('anaperez', { Ubicación: 'Heredia' }, { Ciudad: 'heredia' })[0][1], ['mismo usuario «anaperez» y mismo lugar «heredia»']);
+});
+
+test('ni los dudosos, ni las páginas, ni un correo genérico unen a nadie', () => {
+  same(joined([hit('Ana Pérez', 'https://a.com/1', { Usuario: 'luna_88' }), hit('Ana Pérez', 'https://b.com/2', { Usuario: 'luna_88' }, { dudoso: true })]), []);
+  same(joined([hit('Ana Pérez', 'https://a.com/1', { Correo: 'x9@example.com' }), hit('Lista', 'https://b.com/2', { Texto: 'x9@example.com' }, { grupo: 'Páginas que lo mencionan' })]), []);
+  same(joined([hit('info@a.com', '', {}), hit('info@b.com', '', {})]), []);
+  const mail = (address, url) => hit(address, url, {}, { grupo: 'Correos' });
+  same(joined([mail('luna1@a.com', 'https://foro.com/hilo/7'), mail('sol22@b.com', 'https://foro.com/hilo/7')]), []);
+  assert.equal(joined([mail('luna1@a.com', 'https://github.com/zorro9'), hit('Ana Pérez', 'https://github.com/zorro9')]).length, 1);
+});
+
+test('de una ficha se propone lo nuevo, y del nombre solo lo que cuadra con lo confirmado', () => {
+  const fact = (tipo, valor, url = '', estado = 'confirmado') => ({ tipo, valor, url, estado, detalles: {} });
+  const person = { nombre: 'Vendedor', datos: [fact('Nombre', 'Ana Pérez'), fact('Perfiles', 'GitHub', 'https://github.com/luna_88'), fact('Correo', 'no@example.com', '', 'descartado')] };
+  const found = [hit('GitHub', 'https://www.github.com/luna_88/', {}, { exacto: true }), hit('GitLab', 'https://gitlab.com/luna_88', {}, { exacto: true }), hit('Falso', 'https://f.com/luna_88', {}, { exacto: true, dudoso: true }),
+    hit('no@example.com', 'https://z.com/1', {}, { exacto: true }), hit('Ana Pérez', 'https://a.com/1', { Usuario: 'luna_88' }), hit('Ana Pérez', 'https://b.com/2', { Usuario: 'otra_1' }),
+    hit('Página', 'https://p.com/1', {}, { exacto: true, grupo: 'Páginas que lo mencionan' })];
+  same(proposals(person, found).map(i => i.urls[0]), ['https://gitlab.com/luna_88', 'https://a.com/1']);
 });
 
 test('solo es nuevo lo que faltaba y su herramienta sí funcionó entonces', () => {

@@ -18,7 +18,7 @@ function Install-Python($version, $name) {
 }
 function Install-Packages($name, $python, [string[]]$packages) {
   Remove-Tree "$h\$name\paquetes"
-  uv pip install --target "$h\$name\paquetes" --python "$h\$python\python.exe" $packages; Assert-Ok "instalar $name"
+  uv pip install --target "$h\$name\paquetes" --python "$h\$python\python.exe" -c "$PSScriptRoot\versiones\$name.txt" $packages; Assert-Ok "instalar $name"
   Remove-Tree "$h\$name\paquetes\bin"
 }
 function Get-Verified($urls, $file, $sha256) {
@@ -45,7 +45,7 @@ function Edit-File($path, $old, $new) {
 }
 
 $pasos = [ordered]@{
-  'Python'       = { Install-Python 3.11 python311; Install-Python 3.14 python314 }
+  'Python'       = { Install-Python 3.11.18 python311; Install-Python 3.14.11 python314 }
   'Sherlock'     = { Install-Packages sherlock python311 'sherlock-project' }
   'Maigret'      = { Install-Packages maigret python311 'maigret' }
   'Holehe'       = { Install-Packages holehe python311 'holehe', 'socksio' }

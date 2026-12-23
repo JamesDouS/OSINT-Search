@@ -46,6 +46,13 @@ class Padron(unittest.TestCase):
     def test_da_la_cedula_y_el_lugar_donde_vota(self):
         self.assertEqual(list(padron.find(write(self.file), 'Luis Mora', lambda: False)), [('0-0001-0003', 'Luis Mora Perez', 'San Pedro, Barva, Heredia')])
 
+    def test_por_cedula_da_solo_a_esa_persona_se_escriba_como_se_escriba(self):
+        for wanted in ('0-0001-0003', '000010003', '0 0001 0003', '0-1-3', '00-0001-0003'):
+            with self.subTest(wanted=wanted):
+                self.assertEqual(self.names(wanted), ['Luis Mora Perez'])
+        self.assertEqual(self.names('0-0001-0009'), [])
+        self.assertEqual([padron.identity(text) for text in ('Ana Pérez', '12345', '8888-8888', '1-02345-0567')], [''] * 4)
+
     def test_un_codigo_sin_lugar_no_lo_detiene(self):
         write(self.file, places='101001,SAN JOSE,CENTRAL,HOSPITAL')
         self.assertEqual(list(padron.find(self.file, 'Luis Mora', lambda: False)), [('0-0001-0003', 'Luis Mora Perez', '')])

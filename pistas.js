@@ -2,7 +2,10 @@
 
 const plain = text => String(text).normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
 
+const isIdentity = text => /^(0?\d[\s-]\d{1,4}[\s-]\d{1,4}|0?\d{9})$/.test(text.trim());
+
 function usernames(name) {
+  if (isIdentity(name)) return [];
   const words = plain(name).split(/\s+/).map(word => word.replace(/[^a-z0-9]/g, '')).filter(Boolean);
   if (words.length < 2) return [];
   const first = words[0], last = words[words.length > 3 ? 2 : 1];
@@ -69,6 +72,63 @@ function nextSearch(label, value, url) {
 
 const isNew = (item, before) => Boolean(before) && !item.dudoso && !before.ids.includes(item.id)
   && item.por.some(id => before.herramientas.includes(id));
+
+const PAGES = 'Páginas que lo mencionan';
+const SHARED_BOXES = ['info', 'contacto', 'contact', 'admin', 'ventas', 'sales', 'hola', 'hello', 'support', 'soporte', 'office', 'mail', 'email'];
+const bare = text => plain(text).replace(/[^\p{L}\p{N}]/gu, '');
+
+function clues({ titulo, urls, datos }, name, accounts) {
+  const found = new Map(), { Usuario = '', ...rest } = datos;
+  const texts = [titulo, ...Object.values(rest)].map(String), names = [name, datos.Nombre || titulo];
+  const obvious = new Set(names.flatMap(text => [...usernames(text), text, ...text.split(/\s+/)]).map(bare));
+  const town = PLACE_FACTS.map(label => plain(datos[label] ?? '').trim()).find(text => text && !BY_NAME[text]);
+  const mails = texts.flatMap(text => text.toLowerCase().match(/[\w.+-]+@(?:[\w-]+\.)+[a-z]{2,}/g) ?? []);
+  const others = Object.entries(rest).filter(([label]) => label.startsWith('Usuario en ')).map(([, value]) => String(value));
+  for (const mail of mails) if (!SHARED_BOXES.includes(mail.split('@')[0])) found.set(`correo ${mail}`, `mismo correo «${mail}»`);
+  for (const raw of [Usuario, ...others, ...mails.map(mail => mail.split('@')[0])]) {
+    const user = raw.toLowerCase().replace(/^@/, '').split('@')[0].replace('.bsky.social', '');
+    if (bare(user).length < 4 || SHARED_BOXES.includes(user)) continue;
+    if (!obvious.has(bare(user))) found.set(`usuario ${user}`, `mismo usuario «${user}»`);
+    else if (town) found.set(`usuario ${user} ${town}`, `mismo usuario «${user}» y mismo lugar «${town}»`);
+  }
+  for (const url of [...urls.filter(url => !titulo.includes('@') || accounts.has(short(url))), ...texts.flatMap(text => text.match(/https?:\/\/[^\s"'<>()]+/g) ?? [])]) {
+    const address = short(url).toLowerCase();
+    if (address.includes('/')) found.set(`enlace ${address}`, `mismo enlace «${address}»`);
+  }
+  return found;
+}
+
+function samePerson(items, name) {
+  const first = new Map(), groups = new Map(), usable = items.filter(item => !item.dudoso && item.grupo !== PAGES);
+  const accounts = new Set(usable.filter(item => !item.titulo.includes('@')).flatMap(item => item.urls.map(short)));
+  for (const item of usable) {
+    const own = { items: [item], reasons: new Set() };
+    groups.set(item, own);
+    for (const [clue, reason] of clues(item, name, accounts)) {
+      if (!first.has(clue)) {
+        first.set(clue, item);
+        continue;
+      }
+      const group = groups.get(first.get(clue)), mine = groups.get(item);
+      group.reasons.add(reason);
+      if (group === mine) continue;
+      group.items.push(...mine.items);
+      mine.reasons.forEach(other => group.reasons.add(other));
+      mine.items.forEach(moved => groups.set(moved, group));
+    }
+  }
+  return [...new Set(groups.values())].filter(group => group.items.length > 1)
+    .map(({ items: together, reasons }) => ({ items: together, reasons: [...reasons] })).sort((a, b) => b.items.length - a.items.length);
+}
+
+function proposals({ nombre, datos }, found) {
+  const known = new Set(datos.flatMap(({ valor, url }) => [valor, short(valor), url && short(url)]).filter(Boolean).map(plain));
+  const seen = item => item.urls.some(url => known.has(plain(short(url)))) || (!item.urls.length || item.titulo.includes('@')) && known.has(plain(item.titulo));
+  const sure = datos.filter(fact => fact.estado === 'confirmado').map(({ tipo, valor, url, detalles }) => ({ titulo: valor, urls: url ? [url] : [], propio: true,
+    datos: { ...detalles, Usuario: tipo === 'Usuario' ? valor : detalles.Usuario || userOf(url || valor) } }));
+  const tied = new Set(samePerson([...sure, ...found], nombre).filter(group => group.items.some(item => item.propio)).flatMap(group => group.items));
+  return found.filter(item => !item.dudoso && item.grupo !== PAGES && !seen(item) && (item.exacto || tied.has(item)));
+}
 
 function sheet(rows) {
   const cell = value => `"${String(value).replace(/\s+/g, ' ').trim().replace(/^[=+@-]/, "'$&").replaceAll('"', '""')}"`;

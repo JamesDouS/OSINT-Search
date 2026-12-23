@@ -1,8 +1,8 @@
 'use strict';
 
 const TYPES = {
-  nombre: { icon: '🪪', name: 'Nombre', title: 'Buscar a una persona por su nombre', label: 'Nombre y apellido', example: 'Juan Pérez',
-    help: 'Cuentas, correos y registros públicos con ese nombre. El segundo apellido, el país y el lugar distinguen a quienes se llaman igual.' },
+  nombre: { icon: '🪪', name: 'Nombre', title: 'Buscar a una persona por su nombre', label: 'Nombre y apellido, o cédula de Costa Rica', example: 'Juan Pérez',
+    help: 'Cuentas, correos y registros públicos con ese nombre. El segundo apellido, el país y el lugar distinguen a quienes se llaman igual. La cédula solo se busca en el padrón, sin salir de la computadora.' },
   usuario: { icon: '👤', name: 'Usuario', title: 'Buscar un nombre de usuario', label: 'Nombre de usuario', example: 'juan.perez99' },
   perfil: { icon: '🔗', name: 'Enlace de perfil', title: 'Buscar por el enlace de un perfil', label: 'Enlace del perfil', example: 'instagram.com/juan.perez99',
     help: 'Datos, correos y otras cuentas que ese perfil tiene a la vista.' },
@@ -24,8 +24,8 @@ const TYPES = {
     help: 'Posición actual y vuelos recientes.' },
   barco: { icon: '🚢', name: 'Barco', title: 'Rastrear un barco', label: 'Número IMO (7 cifras), MMSI (9 cifras) o nombre', example: '9811000',
     help: 'Posición actual y ficha. El IMO o el MMSI llevan directo a ella.' },
-  google: { icon: '🔎', name: 'Google avanzado', title: 'Búsqueda avanzada en Google',
-    help: 'La búsqueda se escribe sola con los campos rellenos.' },
+  google: { icon: '🔎', name: 'Búsqueda avanzada', title: 'Búsqueda avanzada en la web',
+    help: 'La búsqueda se escribe sola con los campos rellenos. Con la IP oculta se abre en DuckDuckGo; sin ocultarla, en Google.' },
   todas: { icon: '🧰', name: 'Todas las herramientas', title: 'Todas las herramientas',
     help: 'Qué hace cada una y dónde se usa.' },
   historial: { icon: '🕘', name: 'Historial', title: 'Historial de búsquedas',
@@ -83,7 +83,7 @@ async function* events(response) {
   }
 }
 
-const noTor = tool => `No acepta la red Tor. Con la IP oculta la sustituye ${tool.sin_tor}.`;
+const noTor = tool => `No acepta la red Tor. Con la IP oculta se esconde y la sustituye ${tool.sin_tor}.`;
 
 function messages() {
   const node = el('p', { className: 'message', role: 'alert' });
@@ -111,7 +111,14 @@ const country = el('select', { onchange: () => {
 const countryLabel = el('label', {}, 'País', country);
 const place = el('input', { placeholder: 'Ejemplo: Heredia', autocomplete: 'off', spellcheck: false });
 const area = () => ({ pais: country.value, nombres: COUNTRIES[country.value] ?? [], lugar: place.value });
-const local = tool => !tool.pais || !country.value || tool.pais === country.value;
+const usable = tool => (!tool.pais || !country.value || tool.pais === country.value) && !(mode.oculta && tool.sin_tor);
+
+function whenUsable(root, tools) {
+  const react = () => { root.hidden = !tools.some(usable); };
+  onCountry.push(react);
+  onMode.push(react);
+  return root;
+}
 
 function pickCountry(code) {
   country.value = code;
@@ -142,9 +149,18 @@ function printed(root, title) {
   print();
 }
 
+const asFact = (item, searched) => ({ tipo: item.grupo, valor: item.titulo, url: item.urls[0] ?? '', detalles: item.datos,
+  origen: `Según ${item.por.map(id => names[id]).join(', ')}, al buscar «${searched}»${item.dudoso ? '. Marcado como dudoso' : ''}` });
+
+function sameRow({ items, reasons }, searched) {
+  return el('li', {},
+    el('div', { className: 'what' }, ...items.map(({ titulo, urls: [url] }) => url ? link(url, `${titulo} (${short(url).split('/')[0]})`) : el('b', { textContent: titulo }))),
+    el('div', { className: 'who' }, personButton(() => items.map(item => asFact(item, searched)), '＋ Todo a una ficha')),
+    el('p', { className: 'facts', textContent: `Por qué: ${reasons.join('; ')}.` }));
+}
+
 function itemRow(item, showWho, searched) {
   const [url, ...others] = new Map(item.urls.map(u => [short(u), u])).values();
-  const origin = `Según ${item.por.map(id => names[id]).join(', ')}, al buscar «${searched}»${item.dudoso ? '. Marcado como dudoso' : ''}`;
   return el('li', {},
     el('div', { className: 'what' },
       url ? link(url, item.titulo) : el('b', { textContent: item.titulo }),
@@ -152,7 +168,7 @@ function itemRow(item, showWho, searched) {
       ...others.map(other => link(other, `También: ${short(other)}`)), item.nuevo && el('span', { className: 'new', textContent: 'Nuevo' }),
       item.cerca > 0 && el('span', { className: 'near', textContent: COUNTRIES[country.value]?.[0] ?? 'Mismo lugar' })),
     el('div', { className: 'who' }, ...(showWho ? item.por.map(id => el('span', { textContent: names[id] })) : []), follow(item.grupo, item.titulo, { url }),
-      personButton(() => ({ tipo: item.grupo, valor: item.titulo, url: url ?? '', detalles: item.datos, origen: origin }))),
+      personButton(() => asFact(item, searched))),
     factsLine(item.datos));
 }
 
@@ -183,8 +199,10 @@ function resultsView(kind, showWho, attempt) {
   const title = el('h2'), summary = el('p', { className: 'summary', role: 'status' });
   const filter = el('input', { type: 'search', placeholder: 'Filtrar resultados', ariaLabel: 'Filtrar resultados', autocomplete: 'off', oninput: draw });
   const matches = el('p', { className: 'hint', role: 'status' }), index = el('div', { className: 'index' }), body = el('div');
+  const same = groupView('Posiblemente la misma persona', group => sameRow(group, searched));
+  same.root.querySelector('h3').after(el('p', { textContent: 'Comparten algo poco común. Es una pista, no una prueba.' }));
   const keep = keepButton(attempt), actions = el('div', { className: 'links' });
-  const root = el('section', { className: 'results', hidden: true }, title, summary, actions, filter, matches, index, body);
+  const root = el('section', { className: 'results', hidden: true }, title, summary, actions, filter, matches, index, same.root, body);
   let queued, searched, before, person;
 
   const located = item => ({ ...item, cerca: LOCATED.includes(kind) ? nearness(item, country.value, person.place) : 0 });
@@ -212,6 +230,7 @@ function resultsView(kind, showWho, attempt) {
       body.append(...Object.keys(FOLDED).filter(last => groups.has(last)).map(last => groups.get(last).root));
     }
     for (const [name, group] of groups) group.show((lists.get(name) ?? []).sort(rank));
+    same.show(kind === 'nombre' ? samePerson(found, person?.name ?? '') : []);
     index.hidden = lists.size < 3;
     index.replaceChildren(...[...lists].map(([name, list]) => el('button', { type: 'button',
       textContent: `${name} ${list.length.toLocaleString()}`, onclick: () => groups.get(name).root.scrollIntoView({ behavior: 'smooth' }) })));
@@ -229,7 +248,7 @@ function resultsView(kind, showWho, attempt) {
       const user = kind === 'perfil' && userOf(valor);
       actions.replaceChildren(...[user && follow('Usuario', user, { className: 'primary', textContent: `Buscar «${user}» en más redes` }), keep.root,
         TYPES[kind] && personButton(() => ({ tipo: TYPES[kind].name, valor: person.name, url: '', detalles: {}, origen: 'Dato buscado' }), `＋ Añadir «${person.name}» a una ficha`), el('button', { type: 'button', textContent: 'Imprimir o PDF', onclick: () => {
-        groups.forEach(group => group.all());
+        [same, ...groups.values()].forEach(group => group.all());
         printed(root, `OSINT Search - ${valor}`);
       } }), el('button', { type: 'button', textContent: 'Excel (CSV)', onclick: () => download(`OSINT Search - ${valor}.csv`, table()) })].filter(Boolean));
       items.clear();
@@ -289,10 +308,9 @@ function toolRow(tool, attempt) {
   const notice = el('p', { className: 'missed' });
   const details = el('details', {}, el('summary', { textContent: 'Ver registro' }), log);
   const root = el('li', {}, el('label', {}, box, el('b', { textContent: tool.nombre }), el('small', { textContent: tool.hace })), status,
-    tool.sin_tor && el('p', { className: 'missed only-tor', textContent: noTor(tool) }), notice, problem, tool.archivo && voterFile(tool, attempt), details);
+    notice, problem, tool.archivo && voterFile(tool, attempt), details);
   let hits, since, clock;
-  if (tool.pais) onCountry.push(() => { root.hidden = !local(tool); });
-  if (tool.sin_tor) onMode.push(hidden => { box.checked = !(box.disabled = hidden || !tool.instalada); });
+  whenUsable(root, [tool]);
 
   function set(state, text = '', error = '', output = '') {
     clearInterval(clock);
@@ -303,7 +321,7 @@ function toolRow(tool, attempt) {
     log.textContent = output;
     details.hidden = !output;
   }
-  set('', '', missing(tool));
+  set('', '', missing(tool) || (tool.fallo ? `La última vez no funcionó (${when(tool.fallo.fecha)}): ${tool.fallo.problema}` : ''));
   return {
     id: tool.id, missing: missing(tool), root, box, set,
     get state() { return root.dataset.state; },
@@ -345,8 +363,15 @@ function enginesView(kind, attempt) {
     results.finish(!saved.completa, failed(), saved.fecha);
   }
 
-  async function search(path, body, busy, headers) {
-    const used = tools.filter(t => t.box.checked && !t.root.hidden);
+  function clear() {
+    free();
+    tools.forEach(t => t.set('', '', t.missing));
+    results.root.hidden = true;
+  }
+
+  async function search(path, body, busy, headers, only) {
+    const used = only ? [byId[only]] : tools.filter(t => t.box.checked && !t.root.hidden);
+    if (only && byId[only].missing) throw Error('Para buscar por cédula hay que cargar antes el padrón de Costa Rica, aquí abajo.');
     if (!used.length) throw Error('Falta marcar al menos una herramienta.');
     running = new AbortController();
     go.disabled = true;
@@ -377,14 +402,14 @@ function enginesView(kind, attempt) {
       }
     }
   }
-  return { tools, buttons: tools.length ? [go, stop] : [], results: results.root, search, restore, free,
+  return { tools, buttons: tools.length ? [go, stop] : [], results: results.root, search, restore, free, clear,
     list: tools.length > 0 && el('section', {}, el('h2', { textContent: tools.length > 1 ? 'Se consultan a la vez, aquí mismo' : 'Se ejecuta aquí mismo' }),
       el('ul', { className: 'tools' }, ...tools.map(t => t.root))) };
 }
 
 function webView(kind, value, attempt, copy = text => navigator.clipboard.writeText(text)) {
   const tools = catalog.filter(t => t.enlaces[kind]);
-  const all = () => tools.filter(local).flatMap(t => t.enlaces[kind].map(l => l.id));
+  const all = () => tools.filter(usable).flatMap(t => t.enlaces[kind].map(l => l.id));
   const open = ids => attempt(async () => {
     const { valor, enlaces } = await api('enlaces', { tipo: kind, valor: value(), ...area() });
     const chosen = enlaces.filter(l => ids().includes(l.id));
@@ -392,22 +417,17 @@ function webView(kind, value, attempt, copy = text => navigator.clipboard.writeT
     if (chosen.some(l => l.copiar)) await copy(valor);
     await api('abrir', { urls: chosen.map(l => l.url) });
   });
-  function button(tool, { id, texto }) {
-    const node = el('button', { type: 'button', textContent: `${texto} ↗`, onclick: open(() => [id]) });
-    if (tool.sin_tor) onMode.push(hidden => { node.disabled = hidden; });
-    return node;
+  function button({ id, texto }) {
+    return el('button', { type: 'button', textContent: `${texto} ↗`, onclick: open(() => [id]) });
   }
   function row(tool) {
-    const root = el('li', {},
-      el('div', {}, el('b', { textContent: tool.nombre }), el('small', { textContent: tool.hace }), tool.sin_tor && el('small', { className: 'only-tor', textContent: noTor(tool) })),
-      el('div', { className: 'links' }, ...tool.enlaces[kind].map(l => button(tool, l))));
-    if (tool.pais) onCountry.push(() => { root.hidden = !local(tool); });
-    return root;
+    return whenUsable(el('li', {}, el('div', {}, el('b', { textContent: tool.nombre }), el('small', { textContent: tool.hace })),
+      el('div', { className: 'links' }, ...tool.enlaces[kind].map(button))), [tool]);
   }
   return { first: () => open(() => all().slice(0, 1))(),
-    list: tools.length > 0 && el('section', {},
+    list: tools.length > 0 && whenUsable(el('section', {},
       el('h2', {}, el('span', { className: 'only-direct', textContent: 'Se abren en el navegador' }), el('span', { className: 'only-tor', textContent: 'Se abren en una ventana privada, por Tor' }), all().length > 1 && el('button', { type: 'button', textContent: 'Abrir todos', onclick: open(all) })),
-      el('ul', { className: 'tools' }, ...tools.map(row))) };
+      el('ul', { className: 'tools' }, ...tools.map(row))), tools) };
 }
 
 function page(kind, ...children) {
@@ -425,7 +445,7 @@ function dataPage(kind) {
   const input = el('input', { id: `dato-${kind}`, placeholder: `Ejemplo: ${example}`, autocomplete: 'off', spellcheck: false, oninput: guess });
   const engines = enginesView(kind, attempt);
   const web = webView(kind, () => input.value, attempt);
-  const search = () => engines.search('buscar', tools => JSON.stringify({ tipo: kind, valor: input.value, herramientas: tools, ...area() }), busyMark(kind));
+  const search = () => engines.search('buscar', tools => JSON.stringify({ tipo: kind, valor: input.value, herramientas: tools, ...area() }), busyMark(kind), undefined, kind === 'nombre' && isIdentity(input.value) && 'padron');
 
   function guess() {
     const users = kind === 'nombre' ? usernames(input.value) : [];
@@ -461,7 +481,8 @@ function dataPage(kind) {
 function imagePage() {
   const { node: message, attempt } = messages();
   let file;
-  const preview = el('img', { alt: '', hidden: true }), name = el('b', { textContent: 'Elegir un archivo, arrastrarlo aquí o pegarlo con Ctrl+V' });
+  const empty = 'Elegir un archivo, arrastrarlo aquí o pegarlo con Ctrl+V';
+  const preview = el('img', { alt: '', hidden: true }), name = el('b', { textContent: empty });
   const picker = el('input', { type: 'file', onchange: () => picker.files[0] && read(picker.files[0]) });
   const drop = el('label', { className: 'drop' }, picker, preview,
     el('span', {}, name, el('small', { textContent: 'No sale de la computadora. También sirven PDF, Word y videos.' })));
@@ -474,6 +495,16 @@ function imagePage() {
     preview.src = preview.hidden ? '' : URL.createObjectURL(file);
     await engines.search('imagen', () => file, busyMark('imagen'), { 'X-Nombre': encodeURIComponent(file.name) });
   })();
+
+  const wipe = el('button', { type: 'button', textContent: 'Quitar la imagen y los resultados', onclick: attempt(() => {
+    engines.clear();
+    file = undefined;
+    picker.value = url.value = '';
+    URL.revokeObjectURL(preview.src);
+    preview.removeAttribute('src');
+    preview.hidden = true;
+    name.textContent = empty;
+  }) });
 
   async function copyImage() {
     const bitmap = await createImageBitmap(file).catch(() => { throw Error('Ese archivo no se puede copiar como imagen. Hay que subirlo directamente en el sitio.'); });
@@ -497,11 +528,11 @@ function imagePage() {
   document.addEventListener('paste', e => {
     if (location.hash === '#imagen' && e.clipboardData.files[0]) read(e.clipboardData.files[0]);
   });
-  return Object.assign(page('imagen', drop, message,
+  return Object.assign(page('imagen', drop, el('div', {}, wipe), message,
     el('div', { className: 'columns' }, engines.list,
       el('div', {}, fileWeb.list, el('p', { className: 'hint', textContent: 'La imagen queda copiada y se pega con Ctrl+V; en Google, después de tocar el icono de la cámara. Si un sitio no la acepta así, se sube el archivo.' }))),
     engines.results,
-    el('form', { onsubmit: attempt(urlWeb.first) }, el('label', { htmlFor: url.id, textContent: 'Dirección de una foto ya publicada en internet' }),
+    el('form', { onsubmit: attempt(urlWeb.first) }, el('label', { htmlFor: url.id, textContent: 'Dirección de una foto, o de la página donde está publicada' }),
       el('div', { className: 'bar' }, url)), urlWeb.list), { restore(saved) {
     if (saved.tipo === 'imagen') url.value = saved.valor;
     else engines.restore(saved);
@@ -529,7 +560,7 @@ function googlePage() {
   }
   return Object.assign(page('google', el('form', { className: 'fields', onsubmit: attempt(web.first) },
     ...fields.map(f => el('label', {}, f.label, f.input)), el('label', {}, 'Tipo de archivo', type), el('div', { className: 'where' }),
-    el('p', {}, 'Se buscará: ', query), el('button', { className: 'primary', textContent: 'Buscar en Google ↗' })), message),
+    el('p', {}, 'Se buscará: ', query), el('button', { className: 'primary', textContent: 'Buscar ↗' })), message),
   { restore(saved) { query.value = saved.valor; } });
 }
 
@@ -563,7 +594,7 @@ function toolsPage() {
     }
   }) });
   const card = t => cards[t.id] = el('li', {},
-    el('div', {}, el('b', { textContent: t.nombre }), el('small', { textContent: t.hace }),
+    el('div', {}, el('b', { textContent: t.nombre }), el('small', { textContent: t.hace }), t.sin_tor && el('small', { className: 'only-tor', textContent: noTor(t) }),
       kinds(t).length > 0 && el('small', { className: 'uses' }, 'Se usa en: ', ...kinds(t).map(k => el('a', { href: `#${k}`, textContent: TYPES[k].name })))),
     el('div', { className: 'links' },
       t.lanzar && el('button', { type: 'button', textContent: t.lanzar, disabled: !t.instalada, onclick: e => {
@@ -572,8 +603,11 @@ function toolsPage() {
       } }),
       el('button', { type: 'button', textContent: 'Sitio oficial ↗', onclick: attempt(() => api('abrir', { urls: [t.sitio] })) })),
     !t.instalada && el('p', { className: 'problem', textContent: t.archivo ? 'Falta el archivo: se carga en la página «Nombre».' : missing(t) }), el('p', { className: 'verdict' }));
-  return page('todas', el('div', {}, check, el('p', { className: 'hint', textContent: 'Se prueba cada una con un dato de ejemplo.' })), message, ...[...Map.groupBy(catalog, t => t.categoria)].map(([name, tools]) =>
+  const failed = t => t.fallo && mark(t.id, 'error', `La última vez no funcionó (${when(t.fallo.fecha)}): ${t.fallo.problema}`);
+  const root = page('todas', el('div', {}, check, el('p', { className: 'hint', textContent: 'Se prueba cada una con un dato de ejemplo.' })), message, ...[...Map.groupBy(catalog, t => t.categoria)].map(([name, tools]) =>
     el('section', {}, el('h2', { textContent: name }), el('ul', { className: 'tools' }, ...tools.map(card)))));
+  catalog.forEach(failed);
+  return root;
 }
 
 async function main() {

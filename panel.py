@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Queue
 from typing import NamedTuple
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
 import guardado
 import padron
@@ -605,18 +605,48 @@ DUCK = 'https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion'
 NETWORKS = {'Instagram': 'instagram.com/', 'Facebook': 'facebook.com/', 'TikTok': 'tiktok.com/@', 'X': 'x.com/'}
 
 
-def duck(query):
+def duck_pages(query):
     page = fetch_json(f'{DUCK if TOR.hidden else "https://lite.duckduckgo.com"}/lite/?q={quote(query, safe="")}', tries=2, read=text)
     if 'anomaly-modal' in page:
         raise ToolError('DuckDuckGo pide comprobar que no es un robot. Se puede reintentar en unos minutos.')
     for link, title, about in re.findall(r'''href="([^"]+)" class='result-link'>(.*?)</a>(?:(?:(?!result-link).)*?class='result-snippet'>(.*?)</td>)?''', page, re.S):
-        url = parse_qs(urlsplit(html.unescape(link)).query).get('uddg', [link])[0]
+        yield parse_qs(urlsplit(html.unescape(link)).query).get('uddg', [link])[0], prose(title), prose(re.sub(r'</?b>', '', about))
+
+
+def duck(query):
+    for url, title, about in duck_pages(query):
         user, home = account(url)
-        title, site = prose(title), f'.{urlsplit(home).hostname or ""}'.split('.')[-2]
+        site = f'.{urlsplit(home).hostname or ""}'.split('.')[-2]
         exact = 'profile.php' in home or urlsplit(url).path.strip('/').lower() == urlsplit(home).path.strip('/').lower()
         front = 2 if exact else int(f'(@{user}) • '.lower() in title.lower())
         name, *rest = re.split(rf'(?:^| )\((?:@|{re.escape(user)}\))| [•|/-] (?:{site}|Posts)\b|^{site}$', title, flags=re.I)
-        yield user, home, front, name if front and (rest or 'facebook.com' in home) else '', prose(re.sub(r'</?b>', '', about))
+        yield user, home, front, name if front and (rest or 'facebook.com' in home) else '', about
+
+
+MENTIONS = {
+    'nombre': ('"{q}" {area}', '"{q}" {area} "@gmail.com"', '"{q}" {area} "@hotmail.com"', '"{q}" {area} filetype:pdf'),
+    'usuario': ('"{q}"', '"{q}" "@gmail.com"'),
+    'correo': ('"{q}"', '"{q}" filetype:pdf'),
+    'telefono': ('"{q}"',),
+    'dominio': ('"@{q}"', 'site:{q} filetype:pdf'),
+}
+CALLING_CODE = re.compile(r'\+(?:1|7|2[07]|3[0-469]|4[013-9]|5[1-8]|6[0-6]|8[1246]|9[0-58]|\d{3})')
+
+
+def mentions(kind):
+    def engine(q, run):
+        queries, wanted = MENTIONS[kind], plain(q)
+        if kind == 'telefono':
+            wanted = CALLING_CODE.sub('', q, count=1)
+            cut = {8: (4,), 9: (3, 6), 10: (3, 6)}.get(len(wanted), ())
+            parts = [wanted[start:end] for start, end in zip((0, *cut), (*cut, None))]
+            queries += (f'"{"-".join(parts)}"', f'"{" ".join(parts)}"')
+        for query in dict.fromkeys(queries):
+            for url, title, about in duck_pages(' '.join(query.format(q=q, area=' '.join((run.area.place, *run.area.names[:1]))).split())):
+                words = plain(f'{title} {about} {unquote(url)}')
+                if called(q, words) if kind == 'nombre' else wanted in (re.sub(r'[\s().-]', '', words) if kind == 'telefono' else words):
+                    yield found('Páginas que lo mencionan', title, url, key=short(url), Texto=about)
+    return engine
 
 
 def indexed(home):
@@ -832,7 +862,7 @@ def voters_file():
 def voters(q, run):
     if not voters_file().exists():
         raise ToolError('Falta el archivo del padrón.')
-    near, away, place = [], 0, set(plain(run.area.place).split())
+    near, away, place = [], 0, set() if padron.identity(q) else set(plain(run.area.place).split())
     for number, name, town in padron.find(voters_file(), q, lambda: run.search.stopped):
         if place <= set(re.findall(r'\w+', plain(town))):
             near.append((not plain(name).startswith(plain(q)), plain(name), name, number, town))
@@ -966,7 +996,7 @@ def phoneinfoga(q, run):
             site = re.search(r'site:(\S+)', query)
             title = (site[1] if site else 'Documentos publicados' if re.search(r'\bext:', query)
                      else 'Avisos de fraude' if 'Fraud' in query else 'Páginas que lo mencionan')
-            searches.append(found(f'Google: {PHONE_SECTIONS.get(section, section)}', title, m[1], key=m[1]))
+            searches.append(found(f'Búsquedas en {PHONE_SECTIONS.get(section, section)}', title, m[1], key=m[1]))
         elif line.endswith(':'):
             section = line[:-1]
         elif (m := re.match(r'([\w ]+): (.+)', line)) and m[1] in PHONE_LABELS:
@@ -1158,6 +1188,30 @@ def open_recon():
     launch('recon-ng', RECON / 'recon-ng', '--no-analytics', who='recon', cwd=HOME, creationflags=subprocess.CREATE_NEW_CONSOLE)
 
 
+def without_google(url):
+    head, _, query = url.partition('https://www.google.com/search?q=')
+    if head or not query:
+        return url
+    for old, new in (('intext%3A', ''), ('ext%3A', 'filetype%3A'), ('%7C', 'OR')):
+        query = query.replace(old, new)
+    return f'{DUCK}/?q={query}'
+
+
+def picture(url):
+    try:
+        page = fetch_json(url, read=lambda answer: answer.read(1 << 20), accept='*/*')
+    except ToolError:
+        return url
+    if not re.search(rb'<(?:!doctype html|html|head|meta)\b', page[:4096], re.I):
+        return url
+    for tag in re.findall(r'<meta\b[^>]+>', page.decode('utf-8', 'replace'), re.I):
+        if re.search(r'(?:og|twitter):image["\'\s]', tag) and (photo := re.search(r'content=(["\'])(.+?)\1', tag)):
+            photo = urljoin(url, html.unescape(photo[2]))
+            if urlsplit(photo).scheme in ('http', 'https'):
+                return photo
+    raise ValueError('Esa dirección es de una página, no de una foto. Hace falta la de la foto: clic derecho sobre ella y «Copiar dirección de imagen».')
+
+
 def google(query):
     return 'https://www.google.com/search?q=' + quote(query, safe='{}')
 
@@ -1201,7 +1255,7 @@ CATALOG = [
          hace='Tesis y publicaciones de universidades de América Latina y España, por autor.', sitio='https://www.lareferencia.info',
          motores={'nombre': theses}),
     dict(id='padron', nombre='Padrón de Costa Rica', categoria='Registros públicos', pais='CR', archivo=voters_file,
-         hace='Cédula y lugar de votación de los costarricenses mayores de edad. Se busca en esta computadora, así que nadie se entera.',
+         hace='Cédula y lugar de votación de los costarricenses mayores de edad, por nombre o por cédula. Se busca en esta computadora, así que nadie se entera.',
          sitio=VOTERS_PAGE, motores={'nombre': voters}, prueba='María Rodríguez'),
     dict(id='registro-civil', nombre='Registro Civil de Costa Rica', categoria='Registros públicos', pais='CR', sin_tor='Padrón de Costa Rica',
          hace='Nombre completo, fecha de nacimiento y nacionalidad. Pide una cuenta con la cédula, y el TSE guarda quién consulta a quién.',
@@ -1244,7 +1298,7 @@ CATALOG = [
     dict(id='netlas', nombre='Netlas', categoria='Dominios e infraestructura',
          hace='Puertos abiertos y vulnerabilidades conocidas, como Shodan. Sin cuenta permite 10 consultas al día.',
          sitio='https://netlas.io', motores={'dominio': netlas, 'ip': netlas}),
-    dict(id='censys', nombre='Censys', categoria='Dominios e infraestructura',
+    dict(id='censys', nombre='Censys', categoria='Dominios e infraestructura', sin_tor='Netlas',
          hace='Alternativa a Shodan, muy detallada.', sitio='https://platform.censys.io',
          enlaces={'dominio': [('Buscar servidores', 'https://platform.censys.io/search?q=host.dns.names%3A%22{q}%22')],
                   'ip': [('Ver servidor', 'https://platform.censys.io/hosts/{q}')]}),
@@ -1254,27 +1308,33 @@ CATALOG = [
          enlaces=dict.fromkeys(('dominio', 'pagina'), [('Ver tecnologías', 'https://workspace.wappalyzer.com/lookup?website={q}')])),
     dict(id='inversa', nombre='Búsqueda inversa de imágenes', categoria='Imágenes y geolocalización',
          hace='Busca de dónde salió una foto o dónde más aparece.', sitio='https://tineye.com',
-         enlaces={'imagen': [('Google Lens', 'https://lens.google.com/uploadbyurl?url={q}'),
-                             ('Yandex', 'https://yandex.com/images/search?rpt=imageview&url={q}'),
-                             ('TinEye', 'https://tineye.com/search?url={q}')],
-                  'archivo': [('Google', 'https://images.google.com/'), ('Yandex', 'https://yandex.com/images/'),
-                              ('TinEye', 'https://tineye.com/')]}),
+         enlaces={'imagen': [('TinEye', 'https://tineye.com/search?url={q}'), ('Google Lens', 'https://lens.google.com/uploadbyurl?url={q}')],
+                  'archivo': [('TinEye', 'https://tineye.com/'), ('Google', 'https://images.google.com/')]}),
+    dict(id='yandex', nombre='Yandex Imágenes', categoria='Imágenes y geolocalización', sin_tor='Búsqueda inversa de imágenes',
+         hace='Busca la misma foto y otras parecidas.', sitio='https://yandex.com/images/',
+         enlaces={'imagen': [('Yandex', 'https://yandex.com/images/search?rpt=imageview&url={q}')], 'archivo': [('Yandex', 'https://yandex.com/images/')]}),
     dict(id='exiftool', nombre='ExifTool', categoria='Imágenes y geolocalización', programa='exiftool',
          hace='Lee los datos ocultos del archivo: fecha, cámara, programa y a veces el lugar exacto.', sitio='https://exiftool.org',
          motores={'archivo': exiftool}),
+    dict(id='bing-mapas', nombre='Mapas de Bing', categoria='Imágenes y geolocalización',
+         hace='Vista aérea de cualquier lugar, por su nombre o sus coordenadas.', sitio='https://www.bing.com/maps',
+         enlaces={'lugar': [('Vista aérea', 'https://www.bing.com/maps?style=h&q={q}')]}),
     dict(id='copernicus', nombre='Sentinel Hub (Copernicus)', categoria='Imágenes y geolocalización',
          hace='Imágenes de satélite por fecha. EO Browser cerró y ahora es Copernicus Browser. Necesita coordenadas.',
          sitio='https://browser.dataspace.copernicus.eu',
          enlaces={'lugar': [('Copernicus', 'https://browser.dataspace.copernicus.eu/?zoom=14&lat={lat}&lng={lng}')]}),
-    dict(id='earth', nombre='Google Earth', categoria='Imágenes y geolocalización',
+    dict(id='earth', nombre='Google Earth', categoria='Imágenes y geolocalización', sin_tor='Mapas de Bing',
          hace='Vista satelital e histórica de cualquier lugar.', sitio='https://earth.google.com/web/',
          enlaces={'lugar': [('Google Earth', 'https://earth.google.com/web/search/{q}')]}),
     dict(id='wayback', nombre='Wayback Machine', categoria='Archivo web',
          hace='Versiones antiguas de una página, aunque ya no exista.', sitio='https://web.archive.org',
          motores={'pagina': wayback, 'dominio': wayback},
          enlaces={'pagina': [('Ver calendario', 'https://web.archive.org/web/*/{q}')]}),
+    dict(id='menciones', nombre='Menciones en la web', categoria='Archivo web',
+         hace='Páginas y PDF donde aparece el dato, y los correos publicados en ellos.', sitio='https://duckduckgo.com',
+         motores={kind: mentions(kind) for kind in MENTIONS}),
     dict(id='dorks', nombre='Google Dorks', categoria='Archivo web',
-         hace='Búsquedas avanzadas en Google ya escritas para cada dato.', sitio='https://www.google.com',
+         hace='Búsquedas avanzadas ya escritas para cada dato. Con la IP oculta se abren en DuckDuckGo, porque Google suele rechazar Tor.', sitio='https://www.google.com',
          enlaces={'usuario': [('Menciones exactas', google('"{q}"')), ('En redes', google(
                       '"{q}" (site:instagram.com OR site:facebook.com OR site:x.com OR site:tiktok.com OR site:linkedin.com)')),
                       ('En documentos', google('"{q}" ' + DOCS))],
@@ -1290,7 +1350,13 @@ CATALOG = [
                   'dominio': [('Páginas indexadas', google('site:{q}')), ('Documentos', google('site:{q} ' + DOCS)),
                               ('Carpetas abiertas', google('site:{q} intitle:"index of"')), ('Correos', google('"@{q}"'))],
                   'google': [('Buscar en Google', google('{q}') + '{region}')]}),
-    dict(id='flightradar', nombre='Flightradar24', categoria='Transporte', hace='Rastreo de vuelos en tiempo real.',
+    dict(id='airnav', nombre='AirNav Radar', categoria='Transporte', hace='Estado, ruta e historial de un vuelo o de un avión.',
+         sitio='https://www.airnavradar.com',
+         enlaces={'vuelo': [('Como número de vuelo', 'https://www.airnavradar.com/data/flights/{q}'),
+                            ('Como matrícula', 'https://www.airnavradar.com/data/registration/{q}')]}),
+    dict(id='adsbexchange', nombre='ADS-B Exchange', categoria='Transporte', hace='Posición del avión en el mapa, si está en vuelo. Solo con la matrícula.',
+         sitio='https://globe.adsbexchange.com', enlaces={'vuelo': [('Como matrícula', 'https://globe.adsbexchange.com/?reg={q}')]}),
+    dict(id='flightradar', nombre='Flightradar24', categoria='Transporte', sin_tor='AirNav Radar', hace='Rastreo de vuelos en tiempo real.',
          sitio='https://www.flightradar24.com',
          enlaces={'vuelo': [('Como número de vuelo', 'https://www.flightradar24.com/data/flights/{q}'),
                             ('Como matrícula', 'https://www.flightradar24.com/data/aircraft/{q}')]}),
@@ -1336,7 +1402,7 @@ def links(kind, value, area=Area()):
     fields = {'q': quote(value, safe=''), 'barco': f'details/ships/{ship}:{value}' if ship else 'home/', 'perfil': quote(short(value), safe=''),
               'cerca': area.place and quote(f' "{area.place}"'), 'pais': ''.join(quote(f' "{name}"') for name in area.names[:1]), 'region': ''}
     if area.country:
-        fields['region'] = f'&cr=country{area.country}'
+        fields['region'] = quote(f' "{area.names[0]}"') if TOR.hidden and area.names else f'&cr=country{area.country}'
         end = {'GB': 'uk'}.get(area.country, area.country.lower())
         fields['gobierno'] = quote('site:gov' if area.country == 'US' else '({})'.format(' OR '.join(f'site:{name}.{end}' for name in ('go', 'gob', 'gov', 'gub', 'gouv'))))
     if place := COORDS.fullmatch(value):
@@ -1355,8 +1421,21 @@ def links(kind, value, area=Area()):
     return out
 
 
+def remember(ends, sample):
+    with guardado.LOCK:
+        failing = guardado.setting('fallos', {})
+        for end in ends:
+            problem = end['error'] or (sample and not end['total'] and 'No dio resultados con el dato de ejemplo.')
+            if problem and problem != 'Detenida.':
+                failing[end['herramienta']] = {'fecha': guardado.now(), 'problema': problem}
+            elif end['total'] and not problem:
+                failing.pop(end['herramienta'], None)
+        guardado.set_setting('fallos', failing)
+
+
 def public_catalog():
-    return [{'id': t['id'], 'nombre': t['nombre'], 'categoria': t['categoria'], 'hace': t['hace'], 'sitio': t['sitio'],
+    failing = guardado.setting('fallos', {})
+    return [{'fallo': failing.get(t['id']), 'id': t['id'], 'nombre': t['nombre'], 'categoria': t['categoria'], 'hace': t['hace'], 'sitio': t['sitio'],
              'instalada': ready(t), 'archivo': 'archivo' in t, 'pais': t.get('pais'), 'sin_tor': t.get('sin_tor'), 'motores': list(t.get('motores', {})),
              'enlaces': {kind: [{'id': f'{t["id"]}:{i}', 'texto': text} for i, (text, _) in enumerate(rows)]
                          for kind, rows in t.get('enlaces', {}).items()},
@@ -1438,6 +1517,10 @@ class Handler(BaseHTTPRequestHandler):
         require_tor()
         engines = {t['id']: t['motores'][kind] for t in CATALOG if t['id'] in data['herramientas'] and kind in t.get('motores', {})
                    and not (TOR.hidden and t.get('sin_tor'))}
+        if kind == 'nombre' and padron.identity(value):
+            engines = {name: engine for name, engine in engines.items() if name == 'padron'}
+            if not engines:
+                raise ValueError('Una cédula solo se busca en el padrón de Costa Rica: hay que cargar su archivo y dejarlo marcado.')
         if not engines:
             raise ValueError('Ninguna de las herramientas marcadas acepta la red Tor. Solo funcionan con «Ocultar mi IP» apagado.')
         self.stream(kind, value, engines, area)
@@ -1488,6 +1571,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             search.cancel()
+            remember(search.ends, sample=not kind)
             if number:
                 guardado.finish(number, complete, search.ends, list(search.found.values()))
 
@@ -1495,7 +1579,7 @@ class Handler(BaseHTTPRequestHandler):
 def find_links(data):
     value, area = clean(data['tipo'], data['valor']), where(data)
     guardado.visit(data['tipo'], area.label(value) if data['tipo'] == 'nombre' else value, TOR.hidden)
-    return {'valor': value, 'enlaces': links(data['tipo'], value, area)}
+    return {'valor': value, 'enlaces': links(data['tipo'], picture(value) if data['tipo'] == 'imagen' else value, area)}
 
 
 def drop_voters():
@@ -1559,7 +1643,7 @@ def open_urls(urls):
     with SWITCH:
         require_tor()
         if TOR.hidden:
-            RUNNING.add(browser('privada', *TOR.browser_flags(HOME / 'privada'), *urls, programs=CHROME))
+            RUNNING.add(browser('privada', *TOR.browser_flags(HOME / 'privada'), *map(without_google, urls), programs=CHROME))
             return
         for url in urls:
             webbrowser.open(url)

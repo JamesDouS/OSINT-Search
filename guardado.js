@@ -15,12 +15,13 @@ function shield() {
 
   function show(state) {
     if (state.bloqueado) return location.reload();
-    if (state.oculta !== mode.oculta) {
+    const changed = state.oculta !== mode.oculta;
+    mode = state;
+    if (changed) {
       since = Date.now();
       document.body.classList.toggle('tor', state.oculta);
-      onMode.forEach(react => react(state.oculta));
+      onMode.forEach(react => react());
     }
-    mode = state;
     box.checked = state.oculta;
     retry.hidden = !state.problema;
     root.dataset.state = !state.oculta ? 'off' : state.lista ? 'on' : state.problema ? 'error' : 'wait';
@@ -177,7 +178,7 @@ const FACT_TYPES = ['Nombre', 'Usuario', 'Correo', 'Teléfono', 'Perfiles', 'Lug
 const options = (values, selected) => Object.entries(values).map(([value, textContent]) => el('option', { value, textContent, selected: value === selected }));
 let lastPerson;
 
-async function addToPerson(fact) {
+async function addToPerson(facts) {
   const people = await get('fichas'), { node: message, attempt } = messages();
   const choice = el('select', { onchange: () => { name.hidden = choice.value !== ''; } }, ...options(Object.fromEntries(people.map(p => [p.id, p.nombre])), String(lastPerson)),
     el('option', { value: '', textContent: 'Ficha nueva…', selected: !people.length }));
@@ -185,11 +186,17 @@ async function addToPerson(fact) {
   let added = false;
   const dialog = el('dialog', {}, el('form', { onsubmit: attempt(async () => {
     lastPerson = choice.value ? Number(choice.value) : await api('ficha', { id: null, nombre: name.value, notas: '' });
-    await api('dato', { ...fact, persona: lastPerson });
+    for (const fact of facts) {
+      try {
+        await api('dato', { ...fact, persona: lastPerson });
+      } catch (e) {
+        if (facts.length === 1 || e.message !== 'Ese dato ya está en la ficha.') throw e;
+      }
+    }
     added = true;
     dialog.close();
   }) },
-  el('h2', { textContent: 'Añadir a una ficha' }), el('p', {}, `${fact.tipo}: `, el('b', { textContent: fact.valor })),
+  el('h2', { textContent: 'Añadir a una ficha' }), el('p', {}, ...facts.length > 1 ? [`${facts.length} datos`] : [`${facts[0].tipo}: `, el('b', { textContent: facts[0].valor })]),
   el('label', {}, 'Ficha', choice), name, message,
   el('p', { className: 'hint', textContent: 'Entra como «sin confirmar»; en la ficha se confirma o se descarta.' }),
   el('div', { className: 'bar' }, el('button', { className: 'primary', textContent: 'Añadir', autofocus: people.length > 0 }),
@@ -204,7 +211,7 @@ async function addToPerson(fact) {
 function personButton(fact, text = '＋ Ficha') {
   const root = el('button', { type: 'button', className: 'add', textContent: text, title: 'Añadir a la ficha de una persona', onclick: async () => {
     try {
-      if (await addToPerson(fact())) root.textContent = '✓ En ficha';
+      if (await addToPerson([fact()].flat())) root.textContent = '✓ En ficha';
     } catch (e) {
       alert(e.message);
     }
@@ -232,9 +239,71 @@ function factRow(fact, attempt, changed) {
   return root;
 }
 
+function investigation(id, changed) {
+  const { node: message, attempt } = messages();
+  const status = el('p', { role: 'status', className: 'hint' });
+  const stop = el('button', { type: 'button', textContent: 'Detener', hidden: true, onclick: () => running.abort() });
+  const list = groupView('Propuestas', row), root = el('section', {}, status, stop, message, list.root);
+  const found = new Map();
+  let running, pending = [];
+  list.show([]);
+
+  function row(item) {
+    const [url] = item.urls;
+    const decide = estado => attempt(async () => {
+      const dato = await api('dato', { ...asFact(item, item.buscado), persona: id });
+      if (estado) await api('dato/estado', { id: dato, estado, nota: '' });
+      pending = pending.filter(other => other !== item);
+      list.show(pending);
+      await changed();
+    });
+    return el('li', {}, el('div', { className: 'what' }, url ? link(url, item.titulo) : el('b', { textContent: item.titulo }), el('small', { textContent: item.grupo })),
+      el('div', { className: 'links' }, el('button', { type: 'button', textContent: 'Añadir', onclick: decide() }), el('button', { type: 'button', textContent: 'Descartar', onclick: decide('descartado') })),
+      factsLine(item.datos), el('small', { className: 'origin', textContent: asFact(item, item.buscado).origen }));
+  }
+  async function propose() {
+    const person = (await get('fichas')).find(other => other.id === id);
+    pending = person ? proposals(person, [...found.values()]).sort((a, b) => b.por.length - a.por.length) : [];
+    list.show(pending);
+  }
+  return { root, start: ({ datos }) => attempt(async () => {
+    if (running) throw Error('Esa ficha ya se está investigando.');
+    const leads = [...new Map(datos.filter(fact => fact.estado === 'confirmado').map(fact => nextSearch(fact.tipo, fact.valor, fact.url)).filter(Boolean).map(lead => [lead.join('|'), lead])).values()];
+    if (!leads.length) throw Error('Falta confirmar al menos un nombre, usuario, correo, teléfono o perfil de la ficha: se parte de lo confirmado.');
+    if (!confirm(`Se buscará lo confirmado en esta ficha:\n\n${leads.map(([kind, value]) => `${TYPES[kind].name}: ${value}`).join('\n')}`)) return;
+    running = new AbortController();
+    stop.hidden = false;
+    busyMark('fichas')(true);
+    found.clear();
+    let failed = 0, ended = 'Investigación terminada.';
+    try {
+      for (const [i, [kind, value]] of leads.entries()) {
+        status.textContent = `Buscando «${value}» en ${TYPES[kind].name} (${i + 1} de ${leads.length})…`;
+        const tools = catalog.filter(tool => tool.motores.includes(kind) && tool.instalada && usable(tool) && (tool.id === 'padron' || kind !== 'nombre' || !isIdentity(value))).map(tool => tool.id);
+        if (!tools.length) continue;
+        const response = await request('buscar', { method: 'POST', signal: running.signal, body: JSON.stringify({ ...area(), tipo: kind, valor: value, herramientas: tools, lugar: '' }) });
+        for await (const event of events(response)) {
+          if (event.tipo === 'fin') failed += Boolean(event.error);
+          if (event.tipo === 'hallazgo') found.set(event.id, { ...event, buscado: value, exacto: kind !== 'nombre' || found.get(event.id)?.exacto });
+        }
+        await propose();
+      }
+    } catch (e) {
+      ended = 'Investigación detenida.';
+      throw e;
+    } finally {
+      running = null;
+      stop.hidden = true;
+      busyMark('fichas')(false);
+      await propose();
+      status.textContent = [ended, pending.length ? 'Son pistas: hay que añadir o descartar cada una.' : 'Nada nuevo que proponer.', failed && `${count(failed, 'consulta falló', 'consultas fallaron')}.`].filter(Boolean).join(' ');
+    }
+  })() };
+}
+
 function peoplePage() {
   const { node: message, attempt } = messages();
-  const open = new Set(), list = el('div'), empty = el('p', { className: 'hint', textContent: 'No hay fichas todavía. Se crean aquí o con «＋ Ficha», junto a cada resultado.' });
+  const open = new Set(), investigations = new Map(), list = el('div'), empty = el('p', { className: 'hint', textContent: 'No hay fichas todavía. Se crean aquí o con «＋ Ficha», junto a cada resultado.' });
   const newName = el('input', { id: 'ficha-nueva', placeholder: 'Ejemplo: Vendedor del anuncio', autocomplete: 'off' });
 
   function card(person) {
@@ -253,14 +322,16 @@ function peoplePage() {
     }
     const type = el('select', { ariaLabel: 'Tipo de dato' }, ...FACT_TYPES.map(t => el('option', { textContent: t })));
     const value = el('input', { placeholder: 'Dato', ariaLabel: 'Dato', autocomplete: 'off' }), url = el('input', { placeholder: 'Enlace (opcional)', ariaLabel: 'Enlace', autocomplete: 'off' });
+    if (!investigations.has(person.id)) investigations.set(person.id, investigation(person.id, refresh));
+    const work = investigations.get(person.id);
     const root = el('details', { className: 'group person', open: open.has(person.id), ontoggle: () => open[root.open ? 'add' : 'delete'](person.id) },
       el('summary', {}, title, ' ', summary),
-      el('div', { className: 'bar' }, name, el('button', { type: 'button', textContent: 'Imprimir o PDF', onclick: () => printed(root, `Ficha - ${person.nombre}`) }),
+      el('div', { className: 'bar' }, name, el('button', { type: 'button', className: 'primary', textContent: 'Investigar', title: 'Buscar todo lo confirmado y proponer lo nuevo', onclick: () => work.start(person) }), el('button', { type: 'button', textContent: 'Imprimir o PDF', onclick: () => printed(root, `Ficha - ${person.nombre}`) }),
         el('button', { type: 'button', textContent: 'Mapa para IdeTREE', onclick: () => download(`${person.nombre}.ideatree`, mindMap(person)) }), el('button', { type: 'button', textContent: 'Borrar ficha', onclick: attempt(async () => {
         if (!confirm(`¿Borrar la ficha «${person.nombre}» y sus ${count(person.datos.length, 'dato', 'datos')}? No se puede deshacer.`)) return;
         await api('ficha/borrar', { id: person.id });
         await refresh();
-      }) })), notes,
+      }) })), notes, work.root,
       ...[...Map.groupBy(person.datos, d => d.tipo)].map(([group, facts]) => el('section', { className: 'group' }, el('h3', { textContent: group }), el('ul', {}, ...facts.map(f => factRow(f, attempt, changed))))),
       el('form', { className: 'bar', onsubmit: attempt(async () => {
         await api('dato', { persona: person.id, tipo: type.value, valor: value.value, url: url.value.trim(), detalles: {}, origen: 'Escrito a mano' });

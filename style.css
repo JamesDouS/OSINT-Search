@@ -140,6 +140,7 @@ article > .index { align-items: center; margin-top: -8px; color: var(--mut); fon
 .person li > .links { display: flex; gap: 6px; align-items: start; }
 .person li > .origin, .person li > textarea { grid-column: 1 / -1; }
 .person li > textarea { padding: 3px 9px; font-size: 13px; background: var(--bg); }
+.person section:not(.group) > button { margin-top: 8px; }
 .person [data-state=confirmado] select { border-color: var(--ok); color: var(--ok); }
 .person [data-state=descartado] .what { opacity: .5; text-decoration: line-through; }
 [role=status]:not(:empty) { margin-top: 8px; }

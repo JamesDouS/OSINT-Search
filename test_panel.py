@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -234,6 +235,30 @@ class Usuarios(unittest.TestCase):
         self.assertEqual([url.partition('q=')[2] for url in self.asked], [
             '"octocat" site:instagram.com', '"octocat" site:facebook.com', 'site:facebook.com/octocat', '"octocat" site:tiktok.com',
             '"octocat" site:x.com', 'site:x.com/octocat'])
+
+    def test_menciones_da_solo_las_paginas_que_llevan_el_dato(self):
+        found = self.asking(
+            panel.mentions('correo'),
+            lite(('https://example.org/equipo', 'Equipo', 'Escribir a <b>ana@example.com</b>'), ('https://example.org/otra', 'Otra', 'ana en example')),
+            lite(('https://example.org/equipo/', 'Equipo', 'ana@example.com'), ('https://example.org/a.pdf', 'Acta', 'ANA@example.com')), who='ana@example.com')
+        self.assertEqual([(f['titulo'], f['url'], f['clave']) for f in found], [
+            ('Equipo', 'https://example.org/equipo', 'example.org/equipo'), ('Equipo', 'https://example.org/equipo/', 'example.org/equipo'),
+            ('Acta', 'https://example.org/a.pdf', 'example.org/a.pdf')])
+        self.assertEqual([url.partition('q=')[2] for url in self.asked], ['"ana@example.com"', '"ana@example.com" filetype:pdf'])
+
+    def test_menciones_de_un_telefono_lo_busca_como_se_escribe_en_el_pais(self):
+        found = self.asking(panel.mentions('telefono'), lite(('https://example.org/', 'Taller', 'Tel. 2222-3333')),
+                            lite(('https://example.org/b', 'Otro', '2222-3334')), lite(), who='+50622223333')
+        self.assertEqual([f['titulo'] for f in found], ['Taller'])
+        self.assertEqual([url.partition('q=')[2] for url in self.asked], ['"+50622223333"', '"2222-3333"', '"2222 3333"'])
+
+    def test_menciones_de_un_nombre_usa_el_lugar_y_el_pais(self):
+        run = FakeRun()
+        run.area = panel.Area('CR', ('Costa Rica',), 'Heredia')
+        with mock.patch.object(panel, 'fetch_json', return_value=lite(('https://example.org/', 'Pérez, Ana', 'x'), ('https://example.org/c', 'Ana Soto', 'x'))) as fetch:
+            found = list(panel.mentions('nombre')('Ana Pérez', run))
+        self.assertEqual({f['titulo'] for f in found}, {'Pérez, Ana'})
+        self.assertTrue(all('"Ana Pérez" Heredia Costa Rica' in unquote(call.args[0]) for call in fetch.call_args_list))
 
     def test_duckduckgo_no_insiste_si_pide_un_captcha(self):
         with mock.patch.object(panel, 'fetch_json', return_value='<div class="anomaly-modal__title">') as fetch, self.assertRaisesRegex(panel.ToolError, 'robot'):
@@ -501,6 +526,9 @@ class Votantes(unittest.TestCase):
         self.assertIn(str(panel.MOST_VOTERS + 5), self.run_.notice)
         self.assertIn('segundo apellido', self.run_.notice)
 
+    def test_por_cedula_el_lugar_no_esconde_a_la_persona(self):
+        self.assertEqual([name for name, _ in self.ask('0-0001-0003', 'Limón')], ['Luis Mora Perez'])
+
     def test_sin_el_archivo_lo_dice(self):
         with self.assertRaisesRegex(panel.ToolError, 'Falta el archivo'):
             list(panel.voters('Ana Pérez', FakeRun()))
@@ -640,7 +668,7 @@ Country: US
         found = list(panel.phoneinfoga('+12025550123', FakeRun(out)))
         self.assertEqual(found[0]['grupo'], 'Datos del número')
         self.assertIn('País: US', titles(found, 'Datos del número'))
-        self.assertEqual({g: titles(found, f'Google: {g}') for g in ('redes sociales', 'reputación', 'toda la web')}, {
+        self.assertEqual({g: titles(found, f'Búsquedas en {g}') for g in ('redes sociales', 'reputación', 'toda la web')}, {
             'redes sociales': ['facebook.com'], 'reputación': ['Avisos de fraude'],
             'toda la web': ['Páginas que lo mencionan', 'Documentos publicados']})
 
@@ -927,6 +955,19 @@ class Enlaces(unittest.TestCase):
     def test_de_un_perfil_se_busca_quien_lo_enlaza(self):
         self.assertIn('"instagram.com/ana.p"', unquote(self.urls('perfil', 'https://www.instagram.com/ana.p')['dorks']['url']))
 
+    def picture(self, answer):
+        with mock.patch.object(panel, 'fetch_json', side_effect=answer if isinstance(answer, Exception) else lambda url, read, **options: read(io.BytesIO(answer))):
+            return panel.picture('https://example.com/p/1')
+
+    def test_de_una_pagina_se_busca_su_foto_principal(self):
+        page = b'<!DOCTYPE html><html><head><meta content="/fotos/a.jpg?x=1&amp;y=2" property="og:image"></head>'
+        self.assertEqual(self.picture(page), 'https://example.com/fotos/a.jpg?x=1&y=2')
+        self.assertEqual(self.picture(b'\xff\xd8\xff\xe0 foto'), 'https://example.com/p/1')
+        self.assertEqual(self.picture(panel.ToolError('403')), 'https://example.com/p/1', 'si no se puede mirar, se deja como estaba')
+        for bad in (b'<html><title>Iniciar</title></html>', b'<html><meta property="og:image" content="javascript:alert(1)">'):
+            with self.assertRaisesRegex(ValueError, 'página'):
+                self.picture(bad)
+
     def test_barco_por_imo_mmsi_o_nombre(self):
         self.assertTrue(self.urls('barco', '9811000')['marinetraffic']['url'].endswith('/details/ships/imo:9811000'))
         self.assertTrue(self.urls('barco', '353136000')['marinetraffic']['url'].endswith('/details/ships/mmsi:353136000'))
@@ -1126,11 +1167,50 @@ class Servidor(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.request('GET', path)[0], 404)
 
-    def test_catalogo_tiene_las_24_del_excel_y_20_mas_sin_filtrar_rutas(self):
+    def test_catalogo_tiene_las_24_del_excel_y_25_mas_sin_filtrar_rutas(self):
         catalog = self.get('/api/catalogo')
-        self.assertEqual((len(catalog), len({tool['id'] for tool in catalog})), (44, 44))
+        self.assertEqual((len(catalog), len({tool['id'] for tool in catalog})), (49, 49))
         self.assertNotIn('.exe', json.dumps(catalog))
         self.assertNotIn('.zip', json.dumps(catalog))
+
+    def test_recuerda_que_herramienta_fallo_hasta_que_vuelve_a_funcionar(self):
+        chosen = next(t for t in panel.CATALOG if t['id'] == 'orcid')
+
+        def failure():
+            return next(t for t in self.get('/api/catalogo') if t['id'] == 'orcid')['fallo']
+
+        def search(engine):
+            with mock.patch.dict(chosen, motores={'nombre': engine}):
+                self.post('/api/buscar', {'tipo': 'nombre', 'valor': 'Ana Pérez', 'herramientas': ['orcid']})
+        self.assertIsNone(failure())
+        search(mock.Mock(side_effect=panel.ToolError('El sitio no respondió.')))
+        self.assertEqual(failure()['problema'], 'El sitio no respondió.')
+        search(mock.Mock(side_effect=panel.ToolError('Detenida.')))
+        search(lambda q, run: iter([]))
+        self.assertIsNotNone(failure(), 'no encontrar a nadie no prueba que funcione')
+        search(lambda q, run: iter([panel.found('Personas con ese nombre', 'Ana Pérez')]))
+        self.assertIsNone(failure())
+        with mock.patch.object(panel, 'samples', return_value={'orcid': lambda q, run: iter([])}):
+            self.post('/api/comprobar', {})
+        self.assertIn('ejemplo', failure()['problema'])
+
+    def test_la_compilacion_fija_las_versiones(self):
+        build = (panel.ROOT / 'construir.ps1').read_text('utf-8')
+        for tool in ('sherlock', 'maigret', 'holehe', 'user-scanner', 'theharvester', 'spiderfoot', 'recon-ng'):
+            lines = (panel.ROOT / f'versiones/{tool}.txt').read_text('utf-8').split()
+            self.assertTrue(lines and all(re.fullmatch(r'[\w.-]+==[\w.+!-]+', line) for line in lines), tool)
+        self.assertRegex(build, r'Install-Python 3\.11\.\d+ python311; Install-Python 3\.14\.\d+ python314')
+
+    def test_una_cedula_no_sale_de_la_computadora(self):
+        outside, inside, chosen = mock.Mock(return_value=iter([])), mock.Mock(return_value=iter([])), {t['id']: t for t in panel.CATALOG}
+        body = {'tipo': 'nombre', 'valor': '0-0001-0003', 'herramientas': ['orcid', 'padron']}
+        with mock.patch.dict(chosen['orcid'], motores={'nombre': outside}), mock.patch.dict(chosen['padron'], motores={'nombre': inside}):
+            self.assertEqual(self.post('/api/buscar', body)[0], 200)
+            status, answer = self.post('/api/buscar', {**body, 'herramientas': ['orcid']})
+        inside.assert_called_once()
+        outside.assert_not_called()
+        self.assertEqual(status, 400)
+        self.assertIn('padrón', json.loads(answer)['error'])
 
     def test_el_pais_y_el_lugar_quedan_en_el_historial_y_a_las_herramientas_llega_solo_el_nombre(self):
         asked, body = [], {'tipo': 'nombre', 'valor': 'Ana Pérez, Mora', 'herramientas': ['orcid'], 'pais': 'CR', 'nombres': ['Costa Rica', 'Costa "Rica"'], 'lugar': ' Heredia, '}
@@ -1330,6 +1410,17 @@ class Servidor(unittest.TestCase):
         self.assertIn('--proxy-server=socks5://127.0.0.1:2222', command)
         self.assertEqual(command[-2:], ['https://example.com/', 'https://example.org/'])
 
+    def test_con_la_ip_oculta_las_busquedas_de_google_van_a_duckduckgo(self):
+        self.hide()
+        self.addCleanup(panel.RUNNING.clear)
+        with mock.patch.object(panel.subprocess, 'Popen') as popen:
+            self.post('/api/abrir', {'urls': ['https://www.google.com/search?q=%28ext%3Adoc+%7C+ext%3Apdf%29+intext%3A%2212025550123%22', 'https://www.google.com/maps']})
+        search, other = popen.call_args.args[0][-2:]
+        self.assertEqual(search, f'{panel.DUCK}/?q=%28filetype%3Adoc+OR+filetype%3Apdf%29+%2212025550123%22')
+        self.assertEqual(other, 'https://www.google.com/maps')
+        link, = panel.links('google', 'informe anual', panel.Area('CR', ('Costa Rica',)))
+        self.assertTrue(unquote(link['url']).endswith('q=informe anual "Costa Rica"'), 'DuckDuckGo no tiene el filtro de país de Google')
+
     def test_la_consola_de_recon_no_manda_estadisticas_a_google(self):
         with mock.patch.object(panel, 'launch') as launch:
             panel.open_recon()
@@ -1449,11 +1540,16 @@ class Servidor(unittest.TestCase):
     def test_lo_que_rechaza_tor_tiene_quien_lo_sustituya(self):
         by_name = {t['nombre']: t for t in panel.CATALOG}
         rejected = [t for t in panel.CATALOG if 'sin_tor' in t]
-        self.assertEqual({t['id'] for t in rejected}, {'shodan', 'hibp', 'registro-civil'})
+        self.assertEqual({t['id'] for t in rejected}, {'shodan', 'hibp', 'registro-civil', 'censys', 'yandex', 'earth', 'flightradar'})
         for tool in rejected:
             other = by_name[tool['sin_tor']]
             self.assertNotIn('sin_tor', other)
-            self.assertLessEqual({*tool.get('motores', {}), *tool.get('enlaces', {})}, set(other['motores']), tool['id'])
+            self.assertLessEqual({*tool.get('motores', {}), *tool.get('enlaces', {})}, {*other.get('motores', {}), *other.get('enlaces', {})}, tool['id'])
+
+    def test_el_primer_enlace_de_cada_pagina_acepta_tor(self):
+        for kind in ('lugar', 'vuelo', 'barco', 'imagen', 'google'):
+            first = next(t for t in panel.CATALOG if kind in t.get('enlaces', {}))
+            self.assertNotIn('sin_tor', first, f'{kind}: Enter abre el primero')
 
     def test_las_consultas_del_propio_panel_van_por_el_tunel(self):
         lines = []
