@@ -1,48 +1,88 @@
 # OSINT Search
 
-Una sola ventana para las 24 herramientas de `Herramientas_OSINT.xlsx` y otras 25. Se elige el tipo de dato, se escribe una vez y se consultan juntas todas las que sirven, sin mostrar la IP.
+Programa de escritorio para Windows que junta 49 herramientas de búsqueda en fuentes abiertas. Se escribe un nombre, un usuario, un correo u otro dato, y se consultan a la vez todas las que sirven para ese tipo de dato. Las consultas salen por Tor para no mostrar la IP.
 
-**Instalar:** con `OSINT-Search-instalador.exe`. Lleva todo dentro: no hay que instalar nada más ni ser administrador. En otra computadora, Windows puede avisar de que no conoce el programa porque no está firmado; se continúa con «Más información» y «Ejecutar de todas formas».
+Solo es para información pública y con un motivo legítimo.
 
-**Abrir:** doble clic en «OSINT Search», en el escritorio. Al cerrar la ventana se apaga todo, también Tor.
+## Instalación
 
-## Ocultar mi IP
+El instalador (`OSINT-Search-instalador.exe`) incluye todo lo necesario y no pide permisos de administrador. No se publica en este repositorio, pero se puede crear siguiendo los pasos de [Desarrollo](#desarrollo).
 
-Se activa solo cada vez que se abre, aunque la última vez se apagara. Las consultas salen por la red [Tor](https://www.torproject.org): los sitios ven la dirección de un voluntario, no la real. Si Tor no está listo, no se busca nada.
+Como no está firmado, Windows puede mostrar un aviso al abrirlo en otra computadora. Se continúa con «Más información» y «Ejecutar de todas formas».
 
-- **No oculta a quien inicia sesión.** El sitio lo reconoce por su cuenta, no por su IP.
-- **El proveedor de internet ve que se usa Tor**, pero no qué se busca.
-- **Algunos sitios lo rechazan.** Shodan, Have I Been Pwned y el Registro Civil de Costa Rica, siempre: con la IP oculta los sustituyen Netlas, XposedOrNot y el padrón electoral. Censys, Google Earth, Flightradar24 y Yandex también fallan por Tor y los sustituyen Netlas, Mapas de Bing, AirNav Radar y TinEye. Con la IP oculta, las que lo rechazan se esconden; en «Todas las herramientas» siguen todas. Las búsquedas de Google se abren en DuckDuckGo. Otros, a ratos: llegan menos resultados y tardan más.
-- **Los enlaces se abren en una ventana privada de Google Chrome.** Sin Chrome no se abren: Edge puede mostrar la IP real aunque salga por Tor.
-- **Una cédula de Costa Rica solo se busca en el padrón**, dentro de la computadora. A las demás herramientas no les llega.
-- **Lo único que va sin Tor es descargar el padrón**, porque el TSE no lo permite. El TSE ve que alguien lo descarga, no a quién se busca después.
-- **Los documentos descargados** pueden conectarse por su cuenta al abrirlos.
-- **Con una VPN:** se enciende y se apaga «Ocultar mi IP». Los sitios ven la IP de la VPN, y en «Privacidad y limpieza» se comprueba cuál es. La empresa de la VPN sí conoce la IP real.
+Al cerrar la ventana del programa se apaga también Tor.
 
-## Buscar personas
+## IP oculta
 
-- **Nombre:** un nombre solo casi no distingue a nadie. Ayudan los dos apellidos, el país y el lugar. Con dos apellidos se busca también con el primero, y se descarta a quien lleva otro segundo apellido.
-- **País:** GitHub, ORCID, Wikidata y LA Referencia devuelven solo a quien figura en ese país. En las demás, lo que dice ser de otro queda aparte, en «De otros países», y lo que no dice de dónde es se queda en su grupo, así que conviene mirarlo. También acota los enlaces de Google.
-- **Enlace de perfil:** se pega la dirección de una cuenta y salen sus datos, sus correos y sus otras cuentas. Instagram, Facebook, X y Threads no enseñan los perfiles sin iniciar sesión: de ellos llega lo que DuckDuckGo tiene guardado.
-- **Correos:** salen de los perfiles, de los cambios publicados en GitHub y de las claves PGP. «Correos probables» junta el usuario con los proveedores más comunes y dice cuáles existen, no de quién son. Gmail no deja comprobarlo: solo sale si tiene cuenta en Gravatar.
-- **Padrón de Costa Rica:** en «Nombre», «Descargar del TSE» abre su página y «Elegir el archivo» carga el ZIP completo, de unos 75 MB. Da la cédula y dónde vota cada costarricense mayor de edad. No trae menores, extranjeros, direcciones ni familiares. El TSE lo publica cada mes: para renovarlo se quita y se carga el nuevo.
+La opción «Ocultar mi IP» está activa cada vez que se abre el programa, aunque se haya apagado la vez anterior. Los sitios ven la dirección de un nodo de [Tor](https://www.torproject.org) en lugar de la real, y si Tor no está listo no se hace ninguna búsqueda.
+
+Tiene sus límites:
+
+- Al iniciar sesión en un sitio, ese sitio reconoce la cuenta igual.
+- El proveedor de internet sabe que se usa Tor, aunque no qué se busca.
+- Un documento descargado puede conectarse por su cuenta al abrirlo.
+- Algunos sitios tardan más por Tor, dan menos resultados o lo rechazan.
+
+Las herramientas que no aceptan Tor se esconden mientras la IP está oculta, aunque siguen en «Todas las herramientas». Estas son sus alternativas:
+
+| No acepta Tor | Alternativa |
+|---|---|
+| Shodan, Censys | Netlas |
+| Have I Been Pwned | XposedOrNot |
+| Registro Civil de Costa Rica | Padrón electoral |
+| Google Earth | Mapas de Bing |
+| Flightradar24 | AirNav Radar |
+| Yandex | TinEye |
+
+Las búsquedas de Google se abren en DuckDuckGo. Los enlaces usan una ventana privada de Google Chrome; si Chrome no está instalado no se abren, porque Edge puede mostrar la IP real incluso con Tor.
+
+Lo único que va sin Tor es la descarga del padrón de Costa Rica, ya que el TSE lo rechaza. El TSE ve la descarga, pero no a quién se busca después.
+
+Para usar una VPN se enciende la VPN y se apaga «Ocultar mi IP». En «Privacidad y limpieza» se comprueba qué IP ven los sitios. La empresa de la VPN sí conoce la real.
+
+## Búsqueda de personas
+
+Con un nombre solo aparece mucha gente distinta. El segundo apellido, el país y el lugar ayudan a separar a quienes se llaman igual. Si se escriben dos apellidos, se busca también con el primero y se descarta a quien tiene otro segundo apellido.
+
+GitHub, ORCID, Wikidata y LA Referencia filtran por país. En las demás fuentes, quien dice ser de otro lugar queda en «De otros países», y quien no lo indica se queda en la lista principal.
+
+Con el enlace de un perfil se obtienen sus datos públicos, correos y otras cuentas. Instagram, Facebook, X y Threads no muestran perfiles sin iniciar sesión, así que de esos sitios solo llega lo que tenga guardado DuckDuckGo.
+
+Los correos salen de perfiles, de cambios publicados en GitHub y de claves PGP. «Correos probables» combina el usuario con los proveedores más comunes e indica cuáles existen, pero no de quién son. Los de Gmail solo aparecen si tienen cuenta en Gravatar.
+
+### Padrón de Costa Rica
+
+En «Nombre», el botón «Descargar del TSE» abre la página oficial y «Elegir el archivo» carga el ZIP completo, de unos 75 MB. Permite buscar por nombre o por cédula, y muestra la cédula y el lugar de votación de los costarricenses mayores de edad. No incluye menores, extranjeros, direcciones ni familiares.
+
+La búsqueda se hace dentro de la computadora, y una cédula nunca se envía a las demás herramientas. El TSE publica un padrón nuevo cada mes; para actualizarlo se quita el anterior y se carga el nuevo.
+
+## Resultados
+
+Un resultado es solo una pista. Antes de darlo por bueno hay que abrirlo y comprobar que se trata de la misma persona. Tampoco aparecen todas las cuentas, y LinkedIn solo se consulta mediante enlaces.
+
+- «Posiblemente la misma persona» agrupa resultados que comparten usuario, correo o enlace. Si el usuario es solo el nombre, como `anaperez`, tiene que coincidir también la ciudad.
+- «Dudosos» reúne los sitios que también dicen encontrar a un usuario inventado.
+- «Sitios sin respuesta clara» son los que bloquearon la consulta, no conectaron o cambiaron su página. Ahí no se sabe si la cuenta existe.
+- El botón «Buscar», junto a un correo, nombre, dominio o IP, inicia otra búsqueda con ese dato.
 
 ## Historial y fichas
 
-- **Historial:** cada búsqueda queda con sus resultados. Las guardadas no se borran al vaciarlo.
-- **Repetir una búsqueda** marca como «Nuevo» lo que no salió la vez anterior. Solo compara las herramientas que funcionaron las dos veces.
-- **Investigar una ficha:** busca todo lo confirmado en ella y propone lo nuevo, para añadirlo o descartarlo. Del nombre solo propone lo que comparte algo con lo confirmado. Lo descartado no se vuelve a proponer.
-- **Fichas:** una por persona. Los datos entran como «sin confirmar», con su origen y su fecha, y después se confirman o se descartan.
-- **Llevarse lo encontrado:** los resultados, impresos, en PDF o en una tabla de Excel; las fichas, impresas, en PDF o como mapa para IdeTREE.
-- **Copia de seguridad:** en «Privacidad y limpieza». Para recuperarla, con OSINT Search cerrado, se pone en `mis-datos` con el nombre `panel.db`.
-- **Contraseña:** se pone, se cambia y se quita en «Privacidad y limpieza». Cifra las dos cosas y se pide al abrir. Si se olvida, no se pueden recuperar.
-- La contraseña no cubre lo guardado dentro de SpiderFoot o Recon-ng cuando se abren con su propia interfaz.
-- Todo está en `mis-datos\panel.db`, solo en la computadora. La ruta completa sale en «Privacidad y limpieza».
-- El instalador no lleva búsquedas ni fichas. Para pasarlas a otra computadora se copia esa carpeta `mis-datos`; la contraseña sigue siendo la misma.
+Cada búsqueda se guarda en el historial con sus resultados. Al repetirla se marca como «Nuevo» lo que no había salido antes, comparando solo las herramientas que funcionaron las dos veces. Las búsquedas guardadas se conservan al vaciar el historial.
 
-## Qué se usa en cada página
+Las fichas reúnen los datos de una persona con su origen y su fecha. Todo entra como «sin confirmar» y después se confirma o se descarta. El botón «Investigar» busca a partir de lo confirmado y propone datos nuevos; lo descartado no vuelve a salir.
 
-| Página | Se ejecuta aquí mismo | Se abre en el navegador |
+Los resultados se pueden imprimir, guardar en PDF o exportar a una tabla de Excel. Las fichas se imprimen, se guardan en PDF o se exportan como mapa para IdeTREE.
+
+El historial y las fichas están en `mis-datos\panel.db`, solo en la computadora. En «Privacidad y limpieza» aparece la ruta completa y se puede:
+
+- Poner una contraseña que cifra el historial y las fichas. Si se olvida, no hay forma de recuperarlos. No cubre lo que se guarde en SpiderFoot o Recon-ng desde su propia interfaz.
+- Crear una copia de seguridad. Para restaurarla se cierra el programa y se coloca en `mis-datos` con el nombre `panel.db`.
+
+Para pasar los datos a otra computadora se copia la carpeta `mis-datos`. La contraseña sigue siendo la misma.
+
+## Herramientas
+
+| Búsqueda | Dentro del programa | En el navegador |
 |---|---|---|
 | Nombre | Menciones en la web, DuckDuckGo (Instagram, Facebook, TikTok y X), YouTube, Bluesky, Mastodon, Substack, Flickr, Stack Overflow, GitHub, Wikidata, ORCID, LA Referencia, Offshore Leaks, claves PGP, padrón de Costa Rica | Registro Civil de Costa Rica, Google Dorks |
 | Usuario | Menciones en la web, Sherlock, Maigret, WhatsMyName, DuckDuckGo, GitHub, Correos probables, SpiderFoot | Google Dorks |
@@ -58,33 +98,52 @@ Se activa solo cada vez que se abre, aunque la última vez se apagara. Las consu
 | Búsqueda avanzada | | DuckDuckGo con la IP oculta; Google sin ocultarla |
 | Todas las herramientas | SpiderFoot y Recon-ng con su propia interfaz | Maltego, OSINT Framework y el sitio oficial de cada una |
 
-Sin cuenta, Netlas permite 10 consultas al día. OSINT Search las cuenta y avisa cuando se acaban.
+Netlas permite 10 consultas diarias sin cuenta. El programa las cuenta y avisa cuando se acaban.
 
-**Si algo deja de funcionar:** en «Todas las herramientas», «Comprobar herramientas» prueba cada una con un dato de ejemplo y dice cuál falla. Gasta una consulta de Netlas. Lo que falla, ahí o al buscar, queda marcado con su fecha hasta que vuelve a dar resultados.
+Si algo deja de funcionar, «Comprobar herramientas» prueba cada una con un dato de ejemplo. Esa prueba gasta una consulta de Netlas. Las que fallan quedan marcadas con la fecha hasta que vuelven a dar resultados.
 
-## Cómo leer los resultados
+## Desarrollo
 
-- Un resultado es una pista, no una prueba: hay que abrirlo y comprobar que sea la misma persona.
-- **Seguir el hilo:** «Buscar», junto a un correo, un nombre, un dominio o una IP, lanza la búsqueda de ese dato. En «Nombre» se proponen además los usuarios más probables.
-- **«Posiblemente la misma persona»:** en «Nombre», junta los resultados que comparten usuario, correo o enlace, y dice cuál. Un usuario que es solo el nombre (`anaperez`) no basta: tiene que coincidir también la ciudad.
-- **Dudosos:** donde aparece el usuario se busca también a uno inventado. Los sitios que «lo encuentran» dicen que sí a cualquiera.
-- **«N sitios sin respuesta clara»:** bloquearon la consulta, no conectaron o cambiaron su página. Ahí no se sabe si la cuenta existe.
-- **Por nombre salen personas distintas** que se llaman igual, y nunca todas: muchas cuentas no están en ninguna fuente. LinkedIn solo se mira con los enlaces.
-- Es para información pública y con un motivo legítimo.
+El repositorio no incluye las herramientas, que ocupan unos 600 MB. Para descargarlas hace falta [uv](https://docs.astral.sh/uv):
 
-## Mantenimiento
+```powershell
+powershell -ExecutionPolicy Bypass -File construir.ps1 -SinInstalador
+herramientas\python311\pythonw.exe panel.py
+```
 
-Lo de aquí abajo se hace en la carpeta del proyecto, no en la instalada.
+Para crear el instalador se necesita además [NSIS](https://nsis.sourceforge.io):
 
-- **Abrirlo desde el repositorio:** no incluye las herramientas, unos 600 MB. `construir.ps1 -SinInstalador` las descarga (necesita [uv](https://docs.astral.sh/uv)) y se abre con `herramientas\python311\pythonw.exe panel.py`.
-- **Crear otro instalador** (necesita [uv](https://docs.astral.sh/uv) y [NSIS](https://nsis.sourceforge.io)). Con `-Solo Sherlock` se vuelve a instalar solo esa:
+```powershell
+powershell -ExecutionPolicy Bypass -File construir.ps1
+```
 
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File construir.ps1
-  ```
+Pruebas, con [Node](https://nodejs.org) para la segunda:
 
-- **Actualizar una herramienta:** las versiones están fijadas en `versiones\`, para que una nueva no rompa nada sin avisar. Se vacía su archivo, se instala con `-Solo`, se comprueba y se anota lo instalado con `uv pip freeze --path herramientas\sherlock\paquetes`. Las de Python, SpiderFoot, Recon-ng, theHarvester, User Scanner, PhoneInfoga y Tor se cambian en `construir.ps1`. ExifTool es la única sin fijar: su sitio solo conserva la última.
-- **Más fuentes para theHarvester:** la clave va en `datos\.theHarvester\api-keys.yaml` y el nombre de la fuente en `HARVESTER_SOURCES`, dentro de `panel.py`.
-- **Añadir una herramienta:** en `panel.py` se escribe su motor (una función que recibe el dato y entrega `found(...)`) y su entrada en `CATALOG`. La ventana la muestra sola; con `pais='MX'`, solo si se elige ese país. Se arranca siempre con `launch`: es lo que la obliga a salir por Tor. Si no está hecha en Python, `guardia` no la vigila y hay que medir por dónde sale.
-- **Pruebas:** `herramientas\python311\python.exe -m unittest` y, con [Node](https://nodejs.org), `node --test test_pistas.js`. Una abre Chrome oculto para comprobar que no se escapa la IP; conviene repetirla cuando Chrome se actualice.
-- **Desinstalar:** desde «Aplicaciones instaladas», en Windows. Pregunta antes de borrar el historial y las fichas.
+```powershell
+herramientas\python311\python.exe -m unittest
+node --test test_pistas.js
+```
+
+Una de ellas abre Chrome oculto y comprueba que no se escapa la IP. Conviene repetirla cuando Chrome se actualiza.
+
+### Actualizar una herramienta
+
+Las versiones de los paquetes están fijadas en `versiones\`. Para cambiar una se vacía su archivo, se instala de nuevo con `construir.ps1 -Solo Sherlock`, se prueba y se guarda la lista nueva con `uv pip freeze --path herramientas\sherlock\paquetes`.
+
+Las versiones de Python, SpiderFoot, Recon-ng, theHarvester, User Scanner, PhoneInfoga y Tor se cambian en `construir.ps1`. ExifTool no se puede fijar porque su sitio solo conserva la última.
+
+### Añadir una herramienta
+
+En `panel.py` se escribe una función que recibe el dato y entrega `found(...)`, y se añade su entrada a `CATALOG`. Con `pais='MX'` aparece solo al elegir ese país.
+
+Los programas externos se arrancan siempre con `launch`, que los obliga a salir por Tor. `guardia` solo vigila los que están hechos en Python; en los demás hay que medir por dónde salen.
+
+Para dar más fuentes a theHarvester, la clave se guarda en `datos\.theHarvester\api-keys.yaml` y el nombre de la fuente se añade a `HARVESTER_SOURCES`, en `panel.py`.
+
+## Desinstalación
+
+Se hace desde «Aplicaciones instaladas», en Windows. Antes de borrar el historial y las fichas se pide confirmación.
+
+## Licencias
+
+Cada herramienta conserva su propia licencia. La lista está en [LICENCIAS.txt](LICENCIAS.txt).

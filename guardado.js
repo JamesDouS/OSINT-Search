@@ -25,7 +25,7 @@ function shield() {
     box.checked = state.oculta;
     retry.hidden = !state.problema;
     root.dataset.state = !state.oculta ? 'off' : state.lista ? 'on' : state.problema ? 'error' : 'wait';
-    status.textContent = !state.oculta ? 'Apagado: los sitios ven tu IP.'
+    status.textContent = !state.oculta ? 'Apagado: los sitios ven la IP.'
       : state.lista ? 'Activo: sales por la red Tor.'
         : state.problema || `Conectando con Tor… ${state.avance} %${Date.now() - since > 90000 ? '. Tarda más de lo normal: algunas redes lo bloquean.' : ''}`;
   }
